@@ -6,17 +6,21 @@ mod action_names;
 mod current_operations;
 mod emit;
 mod emit_stream;
+mod emit_swift;
 mod emit_transactions;
 pub mod generate;
 mod history;
 pub mod parse;
+mod target;
 pub mod validate;
 pub use emit::{backend_typescript, client_typescript, dart, typescript};
+pub use emit_swift::{check as check_swift, swift};
 pub use history::{
     check_fence, reconcile_action_history, reconcile_history, reconcile_load_history,
     reconcile_model_history,
 };
 pub use parse::{Declarations, Pos, parse};
+pub use target::Target;
 pub use validate::{Validated, validate};
 
 /// Parse, validate and generate the descriptors of one schema source.

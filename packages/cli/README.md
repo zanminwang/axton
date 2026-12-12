@@ -2,7 +2,7 @@
 
 > **Alpha.** AXTON is alpha software: its API is unstable and it is not ready for production use.
 
-The `axton` schema compiler as a prebuilt executable. It generates the TypeScript and Dart APIs for your Models, Mutations and Queries:
+The `axton` schema compiler as a prebuilt executable. It generates the TypeScript and Dart APIs for your Models, Mutations and Queries, and with `--target swift` the Swift API:
 
 ```sh
 npx axton compile models generated

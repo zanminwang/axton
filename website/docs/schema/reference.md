@@ -16,6 +16,7 @@ cargo run -p axton-compiler -- compile INPUT_DIR OUTPUT_DIR \
 | --- | --- |
 | `INPUT_DIR` | Directory containing `.model` files; sorted and compiled together |
 | `OUTPUT_DIR` | Destination for generated artifacts |
+| `--target LANGUAGE` | `typescript`, `dart` or `swift`; repeat it to write several. Without it the compiler writes TypeScript and Dart, as before. With it, only the named languages are written; `schema.json`, `backend.json` and the histories are written either way |
 | `--backend-runtime SPEC` | TypeScript backend import; default `@axtonjs/server` |
 | `--client-runtime SPEC` | TypeScript client import; default `@axtonjs/client` |
 | `--mutation-history FILE` | Override the retained mutation history path; default `INPUT_DIR/history/mutations.json` |
@@ -38,10 +39,11 @@ For source-checkout use, supply runtime paths relative to the output directory; 
 | `client.ts` | Schema-bound `GeneratedClient`, streams and runtime re-exports |
 | `backend.ts` | Typed `Mutations`, `Queries`, `Loaders`, inputs, `CallRejected`, record references and a bound `createBackend` |
 | `generated.dart` | Dart Models, patches, Mutation/Query bindings and generated client |
+| `generated.swift` | Swift Models, filters, orders, update and create operands, relation accessors, Mutation/Query bindings and `GeneratedClient`, with `--target swift` only. It imports the `Axton` module and follows the [Swift client interface](https://github.com/zanminwang/axton/blob/main/docs/superpowers/specs/2026-12-12-swift-client-interface-design.md#5-generated-code-and-the-runtime) |
 
 History is not generated output: `INPUT_DIR/history/mutations.json` retains legacy mutation inputs where used, `INPUT_DIR/history/models.json` retains Model reads, and `INPUT_DIR/history/actions.json` retains each Mutation and Query version's kind, inputs and outputs when the schema declares any. A refused compile leaves all histories and outputs untouched. Generated operation methods and the bound backend factory are executable.
 
-Dart output imports `package:axton/axton.dart`. Commit the history used to generate released clients; regenerating from an empty history loses compatibility information. A history left at the superseded `OUTPUT_DIR/mutation-history.json` is read once, rewritten at the new default and reported on stderr; the old file stays where it is and you can delete it after committing the new one.
+Dart output imports `package:axton/axton.dart`. Swift output imports `Axton` and is refused, before anything is written, for a Model or enum named `Swift`, `Foundation`, `Axton`, `ModelIdentity`, `ModelFilter`, `ModelOrder`, `TransactionModels` or `ApplicationTransaction`, for a field named `record`, `createRecord`, `jsonValue`, `identity` or `hashValue`, and for a few other names that would collide with the generated Swift (the error names each). Swift keywords are escaped with backticks and keep their schema name on the wire. Commit the history used to generate released clients; regenerating from an empty history loses compatibility information. A history left at the superseded `OUTPUT_DIR/mutation-history.json` is read once, rewritten at the new default and reported on stderr; the old file stays where it is and you can delete it after committing the new one.
 
 ## Fields and identities
 

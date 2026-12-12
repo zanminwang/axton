@@ -256,6 +256,8 @@ The client keeps the token of its open transaction, and binds, while the body ru
 
 Child tasks (`async let`, task groups) and `Task { }` inherit task-locals, so they are covered. `Task.detached` does not inherit them: a detached task that calls the client inside the body waits for the commit, and if the body awaits that task, both wait forever. This is the same limit React Native documents, in a narrower form.
 
+A command on a `Transaction` from another transaction's body fails the transaction whose handle was used, as Dart's `_foreignRefusal` does (AXTON-29 part 2 follows Dart here). A `Connection` control inside the body throws `.transactionActive` too; `Connection.close()` there sends `stop` without waiting for it. Inside a cancelled body a new command is refused with `CancellationError` before it is sent (§3.7), but a savepoint's `release` or `rollbackSavepoint` is still sent, so that a body that returns commits.
+
 Because Swift has no un-awaited futures, Dart's "unawaited transaction operation" error mostly disappears. What remains: a `Transaction` command still in flight when the body returns (from a `Task { }` the body did not await) fails the transaction, and a command after the body returned throws `.transactionClosed`. Two savepoints open at the same time on one transaction fail it, as in Dart.
 
 ### 3.11 Minimum OS version
@@ -680,6 +682,12 @@ public final class LiveQuery<Element: Sendable> {
 - A later re-run that fails in Rust is reported as `.failure`, and the watch stays.
 - `resetStore` does not end Model, SQL or unsent-work watches.
 - `LiveQuery` keeps `rows` when its watch fails, sets `phase` to `.failed`, and starts again on `restart()`.
+
+Implemented in AXTON-29 part 2, where this section was silent:
+
+- A `Watch` iterated for the first time after `close()`, or whose registration `close()` interrupts, ends without an error, as every running watch does; it does not throw `.clientClosed`.
+- An unsent-work snapshot that does not decode ends that watch with `.invalidRecord`; only Model watches recover through `watchSnapshot`.
+- `LiveQuery` conforms to `Observable` through its own `ObservationRegistrar` instead of the `@Observable` macro, so that the `rows` and `phase` getters can start the watch; the public surface is the same. `restart()` does nothing unless `phase` is `.failed`.
 
 ### 4.5 Models
 

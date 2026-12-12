@@ -93,9 +93,8 @@ public struct ModelReader<M: Model>: ModelReads {
   }
 }
 
-/// One Model on a client: `client.models.entry`.
-///
-/// `watch(where:)` and `live(where:)` arrive with watches (a later unit).
+/// One Model on a client: `client.models.entry`. `watch(where:)` and
+/// `live(where:)` are in `Watch.swift`.
 public struct LiveModel<M: Model>: ModelReads {
   public let client: Client
   public var port: any ModelReading { client }

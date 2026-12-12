@@ -4,7 +4,7 @@ Issue: AXTON-32 (Linear, project "AXTON 支持 Swift 前端"). Status: proposed,
 
 This document fixes the public Swift interface of the AXTON client before any Swift is written. Two issues start from it: AXTON-28 (the compiler emits Swift) and AXTON-29 (the hand-written Swift client layer). Section 5 is the contract between them; §4.10 lists what the client layer sends to Rust. Background is in the [Swift frontend survey](../../engineering/2026-12-12-swift-frontend-survey.md); neither issue needs to read the Dart client.
 
-Nothing here is implemented. Every Swift declaration below was compiled as a stub ([§9](#9-verification)); behavior statements describe what the Dart client does today, read from its source, and what the Swift client must do.
+Nothing here is implemented. Every Swift declaration below was compiled as a stub ([§9](#9-verification)); behavior statements describe what the Dart client or the Rust core does today, read from source, and what the Swift client must do.
 
 ## Contents
 
@@ -22,16 +22,16 @@ Nothing here is implemented. Every Swift declaration below was compiled as a stu
 
 | Question | Choice |
 | --- | --- |
-| Concurrency | `async`/`await` for every operation, `AsyncSequence` for everything the client emits, an internal actor for the bridge. Closures only where the client asks the app for something: the token, credential refresh, prerequisite handlers, the transaction body, connection reports. |
+| Concurrency | `async`/`await` for every operation, `AsyncSequence` with a typed failure for everything the client emits, an internal actor for the bridge. Closures only where the client calls the app: the token, credential refresh, prerequisite handlers, the transaction body, reports. |
 | Models | `struct`: `Sendable`, `Hashable`, `Identifiable`. |
 | Isolation | Every public type is `Sendable` and usable from any task. Only `LiveQuery` is `@MainActor`. Swift 6 language mode. |
 | SwiftUI | `LiveQuery<Element>`, an `@Observable` class fed by a watch. A view holds it in `@State` and reads `rows`. |
 | Errors | Two types: `AxtonError` for local operations, `CallError` for Mutations, Queries and Fetches. Plus Swift's `CancellationError`. |
 | Cancellation | Cancelling a task stops reads, waits and watches. A write that was submitted always reports its real outcome. |
-| Minimum OS | iOS 17 and macOS 14. Swift tools 6.0. |
-| Wire values | A runtime `JSONValue` and a small `RecordValue` protocol. Not `Codable`. |
-| Omitted or null | Double optional: `text: String?? = nil` is omitted, `text: .null` is an explicit null. |
-| Modules | One hand-written module `Axton`. Generated code is one file, `generated.swift`, compiled into the app and importing `Axton`. |
+| Minimum OS | iOS 18 and macOS 15. Swift tools 6.0. |
+| Wire values | A runtime `JSONValue` and a small `RecordValue` protocol. Not `Codable`. `uuid` is `Foundation.UUID`. |
+| Omitted or null | A nullable field that can be left out is a `FieldValue`: `.omitted` (the default), `.null` or `.value(x)`. |
+| Modules | One package, `AxtonMobile` at `bindings/swift`, with the new product and module `Axton` ([§3.13](#313-package-and-modules)). Generated code is one file, `generated.swift`, compiled into the app. |
 
 ## 2. What the Dart client exposes
 
@@ -41,7 +41,7 @@ The package's public surface is the export list of [axton.dart](../../../package
 
 | Dart | Defined at | Swift |
 | --- | --- | --- |
-| `Client.open(path, schema, stream, connection, prerequisites, …)` | [api/client.dart:131][client] | `Client.open(at:schema:stream:connection:prerequisites:)`. The path is a file `URL`; the schema is JSON text, not a parsed map, because Swift only passes it on to Rust. |
+| `Client.open(path, schema, stream, connection, prerequisites, …)` | [api/client.dart:131][client] | `Client.open(at:schema:stream:connection:prerequisites:onReport:)`. The path is a file `URL`; the schema is JSON text, not a parsed map, because Swift only passes it on to Rust. |
 | `Client.open(libraryPath:)` | [api/client.dart:136][client] | **Not copied.** Swift links the core statically; there is no library to locate. |
 | `Client.open(carrier:)` | [api/client.dart:137][client] | **Not copied** as public API. It is a test seam; AXTON-29 keeps an internal one. |
 | `Client.open(diagnostics:)`, `AxtonDiagnostics`, `AxtonTraceRecord` | [api/client.dart:139][client], [api/diagnostics.dart:6][diagnostics] | **Not copied** in the first version. The trace needs two clock exports that `bindings/mobile` does not have (survey §1, gap 6), and no app needs it yet. |
@@ -58,7 +58,7 @@ The package's public surface is the export list of [axton.dart](../../../package
 | `connect(server, onError:, refreshAuth:, directTimeout:)` | [api/client.dart:422][client] | `Client.connect(_:)` |
 | `connection` | [api/client.dart:130][client] | `Client.connection` |
 | `RuntimeConnection.pause/resume/wake/close` | [bindings/connection.dart:248-254][connection] | `Connection.pause/resume/wake/close` |
-| `onError(Object)` receiving `AdmissionRefused`, `AxtonReport` or a `StateError` | [bindings/connection.dart:66][connection], [:41][connection], [:380][connection] | `ConnectionConfiguration.onReport` receiving the enum `ConnectionReport`. A closed set instead of `Object`. |
+| `onError(Object)` receiving `AdmissionRefused`, `AxtonReport` or a `StateError` | [bindings/connection.dart:66][connection], [:41][connection], [:380][connection] | The `onReport` argument of `Client.open`, receiving the enum `ClientReport`. A closed set instead of `Object`. |
 | `refreshAuth`; failing with `AuthenticationExpired` or an `HttpFailure` of status 401 or 403 means "refused", anything else "transient" | [bindings/connection.dart:369][connection], [:33][connection] | `ConnectionConfiguration.refreshCredentials`; throw `CredentialRefused` for "refused". |
 | `PrerequisiteHandler(arguments, cancelled)`, `PrerequisiteRetry` | [bindings/connection.dart:111][connection], [:100][connection] | `PrerequisiteHandler`, `PrerequisiteRetry`. Task cancellation replaces the `cancelled` future. |
 | `HttpFailure` (a `CallError.cause` carrying a status) | [bindings/live.dart:13][live] | `TransportFailure` |
@@ -118,7 +118,7 @@ The package's public surface is the export list of [axton.dart](../../../package
 | `StateError` with a message that is really a code (`client_closed`, `transaction_active`, `transaction_closed`, `store_in_use`), and `TaskFailure` with `details.code` | [bindings/bridge.dart:415][bridge] | `AxtonError` with a `code`. |
 | `ClientClosedException`, `SubscriptionClosedException`, `BootstrapFailedException`, `BootstrapSupersededException` | [api/subscriptions.dart:145-183][subscriptions] | **Not copied** as types: they are `AxtonError` codes. One type, one `catch`. |
 | `AxtonDateTime.toAxtonPrecision()` | [api/date_time.dart:3][datetime] | `Date.axtonPrecision` |
-| `Present<T>` (generated) | [generated.dart:6][generated] | **Not copied.** Double optional and `.null`; see [§3.9](#39-omitted-and-null). |
+| `Present<T>` (generated) | [generated.dart:6][generated] | `FieldValue<T>`, a runtime type; see [§3.9](#39-omitted-and-null). |
 | Backend handler interfaces (`MutationHandlers<Ctx>` and similar, generated) | [generated.dart:713-730][generated] | **Not copied.** Swift is a client-only target. |
 
 [client]: ../../../packages/frontend/dart/lib/src/api/client.dart
@@ -142,11 +142,11 @@ Every operation is an `async` function. Everything the client emits over time (w
 
 The reason is the shape of the work. Rust answers every request later with an event, which is what a suspended `async` call models directly. A watch has a clear end (the view goes away), and task cancellation already expresses that; a callback API would need its own "stop" token, as TypeScript's does. Swift 6 also checks `Sendable` across these boundaries, which a callback API would push onto the app.
 
-Closures remain in the five places where the client must call the app: the token, credential refresh, a prerequisite handler, the transaction body and connection reports. The first four are `async` closures because the client waits for their result. Reports are a plain closure and not a sequence so that none can be missed: the closure is set before `connect`, and an admission refusal arrives once.
+Closures remain in the five places where the client must call the app: the token, credential refresh, a prerequisite handler, the transaction body and reports. The first four are `async` closures because the client waits for their result. Reports are a plain closure and not a sequence so that none can be missed. It is an argument of `open` and not of the connection, because a client without a connection has reports too (a row that does not decode), and an admission refusal arrives once.
 
 ### 3.2 `Client` is a `final class`, not a public `actor`
 
-`Client` is `Sendable` and its methods are `async`, so it behaves like an actor to callers. It is a class so that it can also have synchronous members: `clientId`, `connection`, and the functions that return a `Watch` without awaiting. Its state lives in the internal bridge actor.
+`Client` is `Sendable` and its methods are `async`, so it behaves like an actor to callers. It is a class so that it can also have synchronous members: `clientId`, `connection`, and the functions that return a `Watch` without awaiting. Its state lives in the internal bridge actor; what a synchronous member reads is kept in a `Mutex`.
 
 ### 3.3 Models are structs
 
@@ -175,7 +175,7 @@ A `LiveQuery` belongs to one query. When the query's arguments change (another d
 
 Alternatives considered:
 
-- **`ObservableObject` and `@Published`.** Works below iOS 17, but invalidates every reader on any change and needs Combine. With iOS 17 as the minimum there is no reason to prefer it.
+- **`ObservableObject` and `@Published`.** Works below iOS 17, but invalidates every reader on any change and needs Combine. With iOS 18 as the minimum there is no reason to prefer it.
 - **`.task { for try await rows in watch { … } }` in each view.** Always available, since `Watch` is public, and right for code outside views. As the only way it makes every view repeat the same state and error handling.
 - **A property wrapper like SwiftData's `@Query`.** Shorter at the call site, but it needs the client in the SwiftUI environment and a way to name a generated model facade from a wrapper argument. It can be built later on top of `LiveQuery` without changing this interface.
 - **`@Observable` model objects** (each row observable on its own). Needs the identity map rejected in §3.3.
@@ -220,7 +220,7 @@ Scalar mapping:
 | Schema type | Swift | Note |
 | --- | --- | --- |
 | `string` | `String` | |
-| `uuid` | `String` | As in Dart and TypeScript; see [§8](#8-open-questions-and-risks), question 2. |
+| `uuid` | `UUID` | Encoded in lowercase, the form the core stores ([schema.rs](../../../crates/core/src/schema.rs), `ScalarType::Uuid`). Raw SQL compares text, so pass `id.jsonValue` as a parameter, not `uuidString`. |
 | `int` | `Int` | The wire allows safe integers only (53 bits). |
 | `float` | `Double` | |
 | `boolean` | `Bool` | |
@@ -230,33 +230,47 @@ Scalar mapping:
 
 ### 3.9 Omitted and null
 
-Update and filter types must tell "leave this field alone" from "set it to null". Dart wraps values in `Present<T>`. Swift uses optionals:
+Updates and filters must tell "leave this field alone" from "it is null". So must a create whose field has a schema default. Dart wraps values in `Present<T>`.
 
-- A non-nullable field has type `T?`. `nil` means omitted.
-- A nullable field has type `T??`. `nil` means omitted, `.some(nil)` means null. The runtime adds `Optional.null` so that the call site reads `text: .null`. `.null` does not compile for a non-nullable field.
+| Field | Swift type | Call site |
+| --- | --- | --- |
+| Non-nullable, can be left out | `T?` | `nil` means left out |
+| Nullable, can be left out | `FieldValue<T>` | left out (the default), `.null`, `.value("new")`, `.of(optional)` |
+| Nullable, must be written (a create without a default) | `T?` | `nil` means null |
 
-So `ItemUpdate(id: id, text: "new")` sets, `ItemUpdate(id: id, text: .null)` clears and `ItemUpdate(id: id)` changes nothing. A wrapper type like `Present` would make the common case, setting a value, the verbose one.
+A double optional (`String??`) was rejected. Swift promotes a `String?` variable to `String??` silently, so `text: draft` with a `nil` draft would have cleared the field, or filtered for null, with nothing at the call site to show it. With `FieldValue` that line does not compile. `.of(draft)` says that the optional is written as it is.
 
-### 3.10 Transaction ownership uses a task-local value
+### 3.10 Transaction ownership uses task-local values
 
 Rust runs the transaction body as a callback while it holds the local write queue. Two rules follow, and Dart enforces both with Zones:
 
-1. Inside the body, an ordinary call on the outer `Client` would wait behind the transaction that is waiting for the body. It must fail at once with `transaction_active`.
+1. Inside the body, an ordinary call on **that** `Client` would wait behind the transaction that is waiting for the body. It must fail at once with `transaction_active`.
 2. A command sent through the `Transaction` carries the savepoint scope it was issued from.
 
-Swift binds a task-local value while the body runs, and another for each `savepoint`. `Client` methods read it to apply rule 1, and `Transaction` methods read it for rule 2. Child tasks (`async let`, task groups) and `Task { }` inherit task-locals, so they are covered. `Task.detached` does not inherit them: a detached task that calls the outer client inside the body waits for the commit, and if the body awaits that task, both wait forever. This is the same limit React Native documents, in a narrower form.
+The client keeps the token of its open transaction, and binds, while the body runs, a task-local map from client to token. A call is refused only when the task-local token of **this** client equals this client's open token ([client.dart:108-110][client]). Testing only whether a task-local is set would be wrong twice: it would refuse calls on another client, and it would keep refusing a `Task { }` started in the body after the transaction ended.
+
+- Each savepoint binds another task-local value for rule 2.
+- A command on a `Transaction` issued inside another transaction's body fails that other transaction ("foreign transaction scope", as in Dart).
+- `Call.value` waits for sync, which cannot progress behind the transaction. Inside a body of its own client it throws: `transaction_uncommitted` for a provisional Call, `AxtonError.transactionActive` for a committed one that has not settled ([actions.dart:81-100][actions]).
+- A `Watch` is checked when `next()` is called, not when the `Watch` is created.
+
+Child tasks (`async let`, task groups) and `Task { }` inherit task-locals, so they are covered. `Task.detached` does not inherit them: a detached task that calls the client inside the body waits for the commit, and if the body awaits that task, both wait forever. This is the same limit React Native documents, in a narrower form.
 
 Because Swift has no un-awaited futures, Dart's "unawaited transaction operation" error mostly disappears. What remains: a `Transaction` command still in flight when the body returns (from a `Task { }` the body did not await) fails the transaction, and a command after the body returned throws `.transactionClosed`. Two savepoints open at the same time on one transaction fail it, as in Dart.
 
 ### 3.11 Minimum OS version
 
-iOS 17 and macOS 14. The Observation framework needs iOS 17. macOS is a platform so that tests run on the host without a simulator (survey §4). No watchOS, tvOS or visionOS: nothing builds the core for them.
-
-The interface avoids anything newer: `Watch` is a concrete type and not `some AsyncSequence<Element, Failure>`, which needs iOS 18.
+iOS 18 and macOS 15. The only consumer, the Most Days app, targets iOS 26, so nothing is gained by supporting older systems, and iOS 18 gives `Mutex` (the `Synchronization` module), `AsyncIteratorProtocol.next(isolation:)` and `AsyncSequence` with a `Failure` type. macOS is a platform so that tests run on the host without a simulator (survey §4). No watchOS, tvOS or visionOS: nothing builds the core for them.
 
 ### 3.12 Names
 
 Concept names follow the [writing conventions](../../writing/guides.md): Model, Mutation, Query, Store, Stream, Bootstrap. The generated entry type stays `GeneratedClient`, and generated type names are those of the Dart emitter (`ItemIdentity`, `ItemFilter`, `ItemOrder`, `ItemUpdate`, `ItemCreate`). This is deliberate and not transliteration: the compiler already rejects schemas whose names collide with these derived names, so the check carries over unchanged, and the three languages can share documentation.
+
+### 3.13 Package and modules
+
+AXTON-27 ([#292](https://github.com/zanminwang/axton/pull/292)) added the package `AxtonMobile` at [bindings/swift](../../../bindings/swift/README.md), whose one product and module, `AxtonMobile`, is the C interface. This layer goes into **the same package**: AXTON-29 adds the product and target `Axton` (`Sources/Axton`), which depends on the target `AxtonMobile`. An application adds that one package and depends on `.product(name: "Axton", package: "swift")`; it does not import `AxtonMobile`. The package name stays `AxtonMobile`, so the [publishing plan](../../engineering/2026-12-12-swift-package-notes.md#3-how-to-publish) is unchanged.
+
+The manifest today says tools 5.9, iOS 15 and macOS 12. AXTON-29 raises it, when it adds the target, to `swift-tools-version: 6.0` and `platforms: [.iOS(.v18), .macOS(.v15)]`, which also builds the package in Swift 6 language mode. The package README and notes that state the old minimums change with it ([§8](#8-open-questions-and-risks)).
 
 ## 4. The Swift interface
 
@@ -267,7 +281,9 @@ Module `Axton`. Bodies are omitted; AXTON-29 writes them. An `init` that the app
 ```swift
 import Foundation
 
-/// One JSON value as it crosses the Rust boundary.
+/// One JSON value as it crosses the Rust boundary. The runtime's parser keeps
+/// booleans, integers and other numbers apart: `true` is never `.int(1)`.
+/// (`JSONSerialization` returns `NSNumber` for all three.)
 public enum JSONValue: Sendable, Hashable {
     case null
     case bool(Bool)
@@ -282,7 +298,7 @@ public enum JSONValue: Sendable, Hashable {
 public typealias Record = [String: JSONValue]
 
 /// A type with a wire form. The runtime conforms `String`, `Int`, `Double`,
-/// `Bool`, `Date`, `JSONValue`, `Record`, `Optional` and `Array`; generated enums and
+/// `Bool`, `UUID`, `Date`, `JSONValue`, `Record`, `Optional` and `Array`; generated enums and
 /// record types conform through the two extensions below.
 public protocol RecordValue: Sendable {
     /// Throws `AxtonError` with code `.invalidRecord`.
@@ -320,11 +336,17 @@ extension Int: RecordValue {
     public init(jsonValue: JSONValue) throws
     public var jsonValue: JSONValue { get }
 }
+/// Decodes `.int` as well: a whole `Float` may arrive without a fraction.
 extension Double: RecordValue {
     public init(jsonValue: JSONValue) throws
     public var jsonValue: JSONValue { get }
 }
 extension Bool: RecordValue {
+    public init(jsonValue: JSONValue) throws
+    public var jsonValue: JSONValue { get }
+}
+/// Encodes as lowercase text, the form the core stores; decodes either case.
+extension UUID: RecordValue {
     public init(jsonValue: JSONValue) throws
     public var jsonValue: JSONValue { get }
 }
@@ -357,9 +379,20 @@ extension Date {
     public var axtonPrecision: Date { get }
 }
 
-extension Optional where Wrapped: ExpressibleByNilLiteral {
-    /// An explicit null in an update or filter field, as opposed to an omitted field.
-    public static var null: Self { .some(nil) }
+/// A nullable field that may also be left out: in an update, a filter, or a
+/// create whose field has a schema default.
+public enum FieldValue<Wrapped: RecordValue & Hashable>: Sendable, Hashable {
+    /// Not supplied.
+    case omitted
+    /// An explicit null.
+    case null
+    case value(Wrapped)
+
+    /// Write an optional as it is: `.null` for `nil`, `.value` otherwise.
+    public static func of(_ optional: Wrapped?) -> Self
+
+    /// `nil` when omitted, so assigning it to a `Record` key leaves the key out.
+    public var wireValue: JSONValue? { get }
 }
 ```
 
@@ -460,19 +493,23 @@ public final class Client: Sendable {
 
     /// Open the Store at `file`, creating it if absent. Works offline. With a
     /// `connection`, connects before returning; if that fails the client is closed.
+    /// `onReport` receives background failures: once per report, in order, off
+    /// the main actor, for the client's whole life.
     public static func open(
         at file: URL,
         schema: Schema,
         stream: String,
         connection: ConnectionConfiguration? = nil,
-        prerequisites: [String: PrerequisiteHandler] = [:]
+        prerequisites: [String: PrerequisiteHandler] = [:],
+        onReport: (@Sendable (ClientReport) -> Void)? = nil
     ) async throws -> Client
 
     /// This Store's durable client identity.
     public let clientId: String
 
     /// Stop the connection, end every watch and release the database. Idempotent.
-    /// Never waits behind a running transaction body.
+    /// Never waits behind a running transaction body. Always call it: releasing
+    /// the last reference is only a safety net.
     public func close() async
 
     /// Replace the Store's content and delivery incarnation. Refused with
@@ -580,11 +617,11 @@ extension Client: MutationSubmitting {
 
 Behavior that the signatures do not show:
 
-- **`open`** fails with `AxtonError`: `.storeInUse` while another client owns the file, `.unclassified` with the runtime's message for an invalid schema, an unsupported file or unwritable storage. A prerequisite name the schema does not declare fails `open`.
+- **`open`** fails with `AxtonError`: `.storeInUse` while another client owns the file, `.unclassified` with the runtime's message for an invalid schema, an unsupported file or unwritable storage. A prerequisite name the schema does not declare fails `open`. When `axton_mobile_runtime_open` returns 0 it throws at once with `error_out`: there is no runtime to wait for.
 - **`close`** sends Rust's priority `close` before anything else, so it never waits behind a transaction body. After it, every pending call fails with `.clientClosed`, every `Watch` ends without an error, every `Call.value` throws `client.closed`, and running app closures are cancelled.
 - **`connect`** throws `.invalidArgument` for a reserved header or a non-positive `directTimeout`, and the runtime's error when a connection is already active.
-- **`bootstrap`** throws `AxtonError`: `.bootstrapSuperseded` when a later run replaced the one this call waited for, `.clientClosed`, or the stored failure's own code.
-- **Inside a transaction body**, every `Client` method throws `.transactionActive`, and a `Watch` created there throws it from its first `next()`. Query and Fetch throw `CallError` with code `transaction_active`.
+- **`bootstrap`** throws `AxtonError`: `.bootstrapSuperseded` when a later run replaced the one this call waited for, `.subscriptionClosed` when `resetStore` closed the registration while it waited, `.clientClosed`, or the stored failure's own code.
+- **Inside a transaction body** of this client, its methods throw `.transactionActive`, and so does `next()` on any of its watches. Query and Fetch throw `CallError` with code `transaction_active`.
 
 ### 4.4 Watches and `LiveQuery`
 
@@ -603,7 +640,9 @@ public struct Watch<Element: Sendable>: AsyncSequence, Sendable {
     public typealias Failure = any Error
 
     public struct AsyncIterator: AsyncIteratorProtocol {
-        public mutating func next() async throws -> Element?
+        public mutating func next(
+            isolation actor: isolated (any Actor)? = #isolation
+        ) async throws(any Error) -> Element?
     }
 
     public func makeAsyncIterator() -> AsyncIterator
@@ -635,10 +674,11 @@ public final class LiveQuery<Element: Sendable> {
 }
 ```
 
-- The first element is the committed result at the time the observer starts. Rust suppresses identical results, so each element differs from the one before.
-- `Client.watch` asks Rust for incremental delivery (`"delivery": "splice-v1"`). The client keeps a private array per iterator, applies splices to it, decodes only inserted rows, and yields the array. If a splice does not fit (wrong base version, index out of range), the client asks once for a full snapshot (`watchSnapshot`) and yields nothing until it arrives. The app does not see this.
-- A row that fails to decode ends the sequence by throwing `.invalidRecord`. Dart reports the error and keeps the stream; an `AsyncSequence` cannot yield after an error.
-- A later re-run that fails in Rust is reported through `onReport` as `.failure`, and the watch stays.
+- The first element is the committed result at the time the observer starts. Rust suppresses identical results.
+- `Client.watch` asks Rust for incremental delivery (`"delivery": "splice-v1"`). The client keeps a private array per iterator that holds each row's record and its decoded value, applies every splice to it, and decodes only inserted rows. If a splice does not fit (wrong base version, index out of range), the client asks once for a full snapshot (`watchSnapshot`) and yields nothing until it arrives. The app does not see this.
+- A row that fails to decode does not end the watch. The client reports `.invalidRow` once for that row, yields nothing while the array contains it, and resumes with the first change after which every row decodes, so the last good rows stay on screen. If the first result has such a row, nothing is yielded yet. Dart also keeps its cache and asks for one full snapshot, but then ignores patches until a snapshot decodes ([client.dart:571-592][client]); decoding from its own cache spares Swift that stall.
+- A later re-run that fails in Rust is reported as `.failure`, and the watch stays.
+- `resetStore` does not end Model, SQL or unsent-work watches.
 - `LiveQuery` keeps `rows` when its watch fails, sets `phase` to `.failed`, and starts again on `restart()`.
 
 ### 4.5 Models
@@ -763,7 +803,8 @@ public final class Call<Output: Sendable>: Sendable {
     /// Throws `CallError` when the backend refused the Mutation, when it was
     /// dropped, when its transaction has not committed (`transaction_uncommitted`)
     /// or rolled back (`transaction_rolled_back`), or when the client closed
-    /// (`client.closed`). Throws `CancellationError` when the waiting task is
+    /// (`client.closed`). Inside a transaction body of its own client, waiting
+    /// for a committed, unsettled Call throws `AxtonError.transactionActive`. Throws `CancellationError` when the waiting task is
     /// cancelled; that stops the wait, not the Mutation.
     public var value: Output {
         get async throws
@@ -773,7 +814,7 @@ public final class Call<Output: Sendable>: Sendable {
 
 A `Call` returned by `Client.submitMutation` is committed: its optimism is in the local database and its queue entry is durable. A `Call` returned inside a transaction is provisional until the transaction commits; `value` throws `transaction_uncommitted` before that and `transaction_rolled_back` (execution `rejected`) if the transaction or its savepoint rolled back. `status` is `.failed` after a rollback.
 
-The client holds a `Call` weakly until something awaits `value`. Asking for `value` after the completion event has passed looks the outcome up in Rust (`callCompletion`), so a late waiter still gets it.
+The client holds a `Call` weakly until something awaits `value`. The first wait on a committed, unsettled Call holds it strongly and also asks Rust once (`callCompletion`), because the completion event may already have passed with nobody to receive it ([actions.dart:200-221][actions]).
 
 ### 4.7 Transactions
 
@@ -843,16 +884,12 @@ public struct ConnectionConfiguration: Sendable {
     public var refreshCredentials: (@Sendable () async throws -> Void)?
     /// The limit for one Query, Fetch or other direct request.
     public var directTimeout: Duration
-    /// Background failures: called once per report, in order, off the main actor.
-    public var onReport: (@Sendable (ConnectionReport) -> Void)?
-
     public init(
         url: URL,
         token: @escaping @Sendable () async throws -> String,
         headers: [String: String] = [:],
         refreshCredentials: (@Sendable () async throws -> Void)? = nil,
-        directTimeout: Duration = .seconds(30),
-        onReport: (@Sendable (ConnectionReport) -> Void)? = nil
+        directTimeout: Duration = .seconds(30)
     )
 }
 
@@ -863,13 +900,15 @@ public struct CredentialRefused: Error, Sendable {
     public init(status: Int = 401)
 }
 
-/// Something the connection could not handle silently. Sync continues unless stated.
-public enum ConnectionReport: Sendable {
+/// Something the client could not handle silently. Sync continues unless stated.
+public enum ClientReport: Sendable {
     /// The backend's `admit` refused this client. The connection has stopped
     /// and retries nothing; connect again to try again.
     case admissionRefused(status: Int, body: JSONValue, message: String)
     /// A queued Mutation no longer replays over newer server state. It stays queued.
     case diverged(DivergedRecord)
+    /// A watched row did not decode. The watch keeps its last good rows.
+    case invalidRow(model: String, row: Record, error: any Error)
     /// A lane failure or protocol violation. The runtime retries with backoff.
     case failure(message: String)
 }
@@ -1036,7 +1075,7 @@ public struct Outbound: Sendable {
 
 This is for AXTON-29. The message shapes are defined in Rust, in [client_bridge/mod.rs](../../../crates/protocols/src/client_bridge/mod.rs), with examples in [envelopes.json](../../../fixtures/bridge/envelopes.json); the C functions are in [ffi.rs](../../../bindings/common/src/ffi.rs). What those files do not say is which message each Swift member sends and what a host must do with the answers.
 
-**Open.** Send `{"type":"open","requestId":"1","path","schema","stream","prerequisiteHandlers"}`, with `schema` as a JSON object and `prerequisiteHandlers` as the registered names (omit it when there are none). The `value` of its completion holds `clientId`. When the completion fails, wait for `runtimeClosed`, detach, then throw.
+**Open.** Send `{"type":"open","requestId":"1","path","schema","stream","prerequisiteHandlers"}`, with `schema` as a JSON object and `prerequisiteHandlers` as the registered names (omit it when there are none). The `value` of its completion holds `clientId`. When the completion fails, wait for `runtimeClosed`, detach, then throw. When the C function returns 0 there is no runtime: throw `error_out` at once.
 
 **Commands.** A member marked "tx" sends the same command as a `transactionCommand` when called on `Transaction`.
 
@@ -1070,16 +1109,23 @@ An `outcome` is `{"status":"succeeded","result"}` or `{"status":"failed","code",
 
 **Rules.**
 
-1. **Drain.** The wake callback only schedules a drain. Drain until the batch is empty, dispatch in order, and never run two drains of one client at once.
-2. **Register while dispatching.** A completion that names a `callId`, `observerId` or savepoint `scope` must be registered before the next event of the same batch is handled. A later event in that batch may already be about it. Resuming a continuation and registering after the `await` is too late.
+1. **Drain.** The wake callback only schedules a drain. Drain until the batch is empty and dispatch in order. The drain loop and every dispatch are synchronous code on the bridge actor, with no `await`: an actor is re-entrant at each suspension, and a second drain or an app call would run between two events. Anything that must wait is started as a task and answers later.
+2. **Register while dispatching.** A completion that names a `callId`, `observerId` or savepoint `scope` must be registered before the next event of the same batch is handled. A later event in that batch may already be about it. Resuming a continuation and registering after the `await` is too late. The same holds for `connect`: install the `http`, `socket` and `refreshAuth` handlers while its completion is dispatched, because the first lane effect can follow in the same batch ([connection.dart:218-228][connection]). The `timer` and `prerequisite` handlers are installed at `open`, before the first drain.
 3. **Transaction.** Rust answers the `transaction` task with a `callback` effect carrying `transactionId`. Run the body as a child of the task that called `transaction`, so that it inherits task-locals and cancellation. Then send `callbackResult {effectId, transactionId, ok, error}` and wait for the task's completion. When the body threw, rethrow its error, not the completion's. A `cancelEffect` or `close` before the body starts means it never starts.
 4. **Calls in a transaction.** `transactionCallState` with `committed` or `rolledBack` settles the provisional state, whether or not anyone holds the `Call`.
-5. **Effects.** Answer with `effectResult {effectId, outcome}`; `outcome` is `{ok: true, value}` or `{ok: false, error: {message, status?, refusal?, retry?}}`. `refusal` is the body of an admission refusal, `retry` marks a transient prerequisite failure. A `cancelEffect` cancels the work; its answer is not sent.
-6. **HTTP.** `POST <base path>/sync/<route>` (`push` goes to `mutations`, `action` to `actions`); answer `value` with `{"status", "body"}`.
-7. **WebSocket.** `GET <base path>/sync/live` with `ws` or `wss`. Send the effect's `subscribe` text once open. Every result uses the same `effectId`: `{ok: true, value: {"event":"message","body"}}` per frame, `{"event":"overflow"}` after the buffer was dropped (keep the socket), and `ok: false` when the socket fails or closes.
-8. **Reports.** A `report` event's `diagnostic.kind` is `records` (each entry becomes `.diverged`), `error` or `protocol` (`.failure`), or `refused` (`.admissionRefused`; the runtime has already stopped the connection, so mark the `Connection` stopped before calling `onReport`).
-9. **Watches.** Apply every splice to the private array, then hand the consumer only the newest array. `streamSubscribe` answers one observer per subscription: keep it for the client's life and fan it out to `watchStatus` iterators.
-10. **Lifetime.** After `runtimeClosed`, detach, fail every waiter with `.clientClosed` and cancel every effect. A `Client` released without `close` must still detach. A `LiveQuery`'s task must not retain the `LiveQuery`, and starting it from the `rows` getter must not change observed state inside the view update.
+5. **Effects.** Answer with `effectResult {effectId, outcome}`; `outcome` is `{ok: true, value}` or `{ok: false, error: {message, status?, refusal?, retry?}}`. `refusal` is the body of an admission refusal, `retry` marks a transient prerequisite failure. An effect with no installed handler is answered at once with `ok: false` and message `unsupported effect`. A `cancelEffect` cancels the work; its answer is not sent.
+6. **HTTP.** `POST <base path>/sync/<route>` (`push` goes to `mutations`, `action` to `actions`). On 2xx, `value` is the response body as a string, as the Dart and TypeScript clients send it. Any other answer is a failure with `status`.
+7. **WebSocket.** `GET <base path>/sync/live` with `ws` or `wss`. When the socket is open, send `{ok: true, value: {"event":"opened"}}` and then the effect's `subscribe` text. `opened` is required: it is the only thing that makes Rust treat the socket as live ([downlink.rs](../../../crates/client/src/sync/downlink.rs), `SocketEvent::Opened`), so without it `watchStatus()` never reports `.live`. The Dart and TypeScript hosts do not send it. Every result uses the same `effectId`: `{"event":"message","body"}` per frame, `{"event":"overflow"}` after the buffer was dropped, and `ok: false` when the socket fails or closes. After `overflow`, close the socket and send nothing more for that effect: Rust forgets the effect and opens a new one, and by the source never sends `cancelEffect` for the old one. `error.status` is only the HTTP status of a refused upgrade: a 401 there asks for a credential refresh. A close code and reason go in the message (`live disconnected: <code> <reason>`), never in `status`.
+8. **Reports.** A `report` event's `diagnostic.kind` is `records` (each entry becomes `.diverged`), `error` or `protocol` (`.failure`), or `refused` (`.admissionRefused`; the runtime has already stopped the connection, so mark the `Connection` stopped before calling `onReport`). Call `onReport` outside the dispatch loop, in order.
+9. **Watches and status.** Apply every splice to the private array, then hand the consumer only the newest array. For status, keep one registration and fan it out to the `watchStatus` iterators; `streamSubscribe` answers the same observer while the registration lives. `resetStore` closes every registration with a terminal snapshot (`closed: true`) while the client stays open ([observers.rs](../../../crates/client/src/runtime/observers.rs), `rebuilt_observers`). Forget a closed registration, send `streamSubscribe` on every `bootstrap()` as Dart does ([client.dart:174-178][client]), and after `resetStore` completes subscribe again if `watchStatus` iterators exist. They do not see the terminal snapshot; they end when the client closes.
+10. **Lifetime.** `close()` sends the `close` input; after `runtimeClosed`, detach, fail every waiter with `.clientClosed` and cancel every effect. A `LiveQuery`'s task must not retain the `LiveQuery`, and starting it from the `rows` getter must not change observed state inside the view update.
+11. **Release without `close()`.** `detach` takes the lock under which the wake runs ([actor.rs](../../../bindings/common/src/actor.rs), `detach`), so the wake must never be where the client is released. Ownership:
+    - The `context` pointer is a separate box, retained with `Unmanaged.passRetained`, that holds only the continuation of an `AsyncStream<Void>`. The wake callback yields to it and does nothing else: it never loads or releases a reference to the bridge.
+    - One drain task iterates that stream and holds the bridge weakly. Effect tasks, timers and everything the bridge stores hold it weakly or not at all.
+    - The bridge's `deinit` calls `detach` and, after it returns, releases the box and finishes the stream.
+    - A `Client`, `Transaction` or `Watch` holds the bridge strongly; a `Connection` holds it weakly.
+
+    An app closure that captures the client (a prerequisite handler, `onReport`) forms a cycle that only `close()` breaks, which is why `close()` is required and `deinit` is a safety net.
 
 ## 5. Generated code and the runtime
 
@@ -1090,14 +1136,14 @@ AXTON-28 writes the emitter. AXTON-29 writes module `Axton`. The rule that lets 
 | Purpose | Symbols |
 | --- | --- |
 | Contract marker | `GeneratedContract.V1` |
-| Values | `JSONValue` and its cases; `Record`; `RecordValue` (`init(jsonValue:)`, `jsonValue`); `RecordCodable` (`init(record:)`, `record`); `Record.value(_:as:)`; `Optional.null` (in documentation comments only; the app uses it) |
+| Values | `JSONValue` and its cases; `Record`; `RecordValue` (`init(jsonValue:)`, `jsonValue`); `RecordCodable` (`init(record:)`, `record`); `Record.value(_:as:)`; `FieldValue` and its `wireValue` |
 | Schema | `Schema.init(json:)` |
 | Model protocols | `Model` (`ModelIdentity`, `ModelFilter`, `ModelOrder`, `modelName`, `modelVersion`, `identity`); `RecordFilter`; `RecordOrder` |
 | Model facades | `ModelReads` and its `related(_:of:as:)` and `referencing(_:relation:from:)`; `ModelReader.init(_:)`; `LiveModel.init(_:)` |
 | Ports | `ModelReading`; `MutationSubmitting.submitMutation(_:version:arguments:decode:)` |
-| Client | `Client.open(at:schema:stream:connection:prerequisites:)`; `Client.invokeQuery(_:version:arguments:store:decode:)`; `Client.transaction(_:)` |
+| Client | `Client.open(at:schema:stream:connection:prerequisites:onReport:)`; `Client.invokeQuery(_:version:arguments:store:decode:)`; `Client.transaction(_:)` |
 | Transaction | `Transaction`; its `rejections` and `failures` |
-| Types named in signatures | `Call`, `ConnectionConfiguration`, `PrerequisiteHandler`, `TransactionRejections`, `TransactionFailures` |
+| Types named in signatures | `Call`, `ConnectionConfiguration`, `PrerequisiteHandler`, `ClientReport`, `TransactionRejections`, `TransactionFailures` |
 
 Everything else in §4 is used by the app directly, through `GeneratedClient.client` (for example `client.client.syncState()`), or through `LiveModel`. Generated code does not wrap it. Dart's `GeneratedClient` forwards about fifteen runtime members one by one ([generated.dart:818-846][generated]); Swift does not, so those members can change without touching the emitter.
 
@@ -1113,10 +1159,10 @@ For a schema, `generated.swift` contains the following. The sample in §5.4 show
 | Enum `E` | `enum E: String, Sendable, Hashable, CaseIterable, Axton.RecordValue`, one case per value. No codec code; the runtime's extension supplies it. |
 | Model `M` | `struct M: Axton.Model, Identifiable` with one `var` per field, a memberwise `init`, `init(record:)`, `record`, `identity`, `modelName`, `modelVersion`, and the two typealiases `ModelFilter = MFilter`, `ModelOrder = MOrder`. |
 | | `struct MIdentity: Axton.RecordCodable, Hashable` with the identity fields. |
-| | `struct MFilter: Axton.RecordFilter`: one optional property per filterable field (`T?`, or `T??` for a nullable field), all defaulting to `nil`; `record` holds only the supplied ones. |
+| | `struct MFilter: Axton.RecordFilter`: one property per filterable field, `T?` or, for a nullable field, `FieldValue<T>` ([§3.9](#39-omitted-and-null)), all left out by default; `record` holds only the supplied ones. |
 | | `struct MOrder: Axton.RecordOrder` with a nested `Field` enum of the orderable fields and `descending`. |
-| | `protocol MCreateInput`, conformed to by `M` and by `struct MCreate`, where a field with a schema default is optional and omitted from `createRecord` when `nil`. |
-| | Update operand types as the Dart emitter derives them (per Model and per Mutation slot): identity fields required, each allowed patch field `T?` or `T??`, an encode-only `record`. |
+| | `protocol MCreateInput`, conformed to by `M` and by `struct MCreate`. A field with a schema default may be left out: `T?` if non-nullable, `FieldValue<T>` if nullable. |
+| | Update operand types as the Dart emitter derives them (per Model and per Mutation slot): identity fields required, each allowed patch field `T?` or, for a nullable field, `FieldValue<T>`; an encode-only `record`. |
 | Relation | An accessor in `extension Axton.ModelReads where M == Source`, calling `related` (forward, returns the target or `nil`) or `referencing` (inverse, returns a list). One declaration serves `client.models` and `tx.models`. |
 | Mutation `N` | `struct NInput: Sendable` with an encode-only `record`; `struct NOutput: Sendable` with a decode-only `init(record:)`, or `Void` when the Mutation has no outputs; a method on `Mutations` that calls `submitMutation` with the name, the version, `input.record` and a decode closure. |
 | Query `N` | `NOutput` as above and a method on `Queries` taking the arguments as parameters plus `store: Bool = true`, calling `invokeQuery`. |
@@ -1124,7 +1170,7 @@ For a schema, `generated.swift` contains the following. The sample in §5.4 show
 
 Rules for the emitter:
 
-1. **Qualify every type that is not generated**: `Swift.String`, `Foundation.Date`, `Axton.Client`. A Model named `Task`, `Data` or `Client` then compiles. The Model and enum names `Swift`, `Foundation` and `Axton` must be rejected for the Swift target, because they would break the qualification itself; so must `ModelIdentity`, `ModelFilter` and `ModelOrder`, the associated type names of `Axton.Model`.
+1. **Qualify every type that is not generated**: `Swift.String`, `Foundation.UUID`, `Foundation.Date`, `Axton.Client`. A Model named `Task`, `Data` or `Client` then compiles. The Model and enum names `Swift`, `Foundation` and `Axton` must be rejected for the Swift target, because they would break the qualification itself; so must `ModelIdentity`, `ModelFilter` and `ModelOrder`, the associated type names of `Axton.Model`.
 2. **Escape keywords** with backticks where Swift allows it (`` `default` ``, `` `case` ``, `` `in` ``). The wire name stays the schema name.
 3. **Reject field names that collide with members the conformances require**: `record`, `createRecord`, `jsonValue`, `identity`, `hashValue`. (`modelName` and `modelVersion` are static and do not collide.)
 4. **`Identifiable`.** If the Model has a field named `id`, that field is the `id`. Otherwise generate `public var id: MIdentity { identity }`.
@@ -1161,13 +1207,13 @@ public struct Item: Axton.Model, Swift.Identifiable {
     public typealias ModelFilter = ItemFilter
     public typealias ModelOrder = ItemOrder
 
-    public var id: Swift.String
+    public var id: Foundation.UUID
     public var day: Swift.String
     public var kind: ItemKind
     public var text: Swift.String?
     public var createdAt: Foundation.Date
 
-    public init(id: Swift.String, day: Swift.String, kind: ItemKind, text: Swift.String?, createdAt: Foundation.Date) {
+    public init(id: Foundation.UUID, day: Swift.String, kind: ItemKind, text: Swift.String?, createdAt: Foundation.Date) {
         self.id = id
         self.day = day
         self.kind = kind
@@ -1197,22 +1243,22 @@ public struct Item: Axton.Model, Swift.Identifiable {
 }
 
 public struct ItemIdentity: Axton.RecordCodable, Swift.Hashable {
-    public var id: Swift.String
-    public init(id: Swift.String) { self.id = id }
+    public var id: Foundation.UUID
+    public init(id: Foundation.UUID) { self.id = id }
     public init(record: Axton.Record) throws { id = try record.value("id") }
     public var record: Axton.Record { ["id": id.jsonValue] }
 }
 
 public struct ItemFilter: Axton.RecordFilter {
-    public var id: Swift.String?
+    public var id: Foundation.UUID?
     public var day: Swift.String?
     public var kind: ItemKind?
-    public var text: Swift.String??
+    public var text: Axton.FieldValue<Swift.String>
     public var createdAt: Foundation.Date?
 
     public init(
-        id: Swift.String? = nil, day: Swift.String? = nil, kind: ItemKind? = nil,
-        text: Swift.String?? = nil, createdAt: Foundation.Date? = nil
+        id: Foundation.UUID? = nil, day: Swift.String? = nil, kind: ItemKind? = nil,
+        text: Axton.FieldValue<Swift.String> = .omitted, createdAt: Foundation.Date? = nil
     ) {
         self.id = id
         self.day = day
@@ -1226,7 +1272,7 @@ public struct ItemFilter: Axton.RecordFilter {
         if let id { record["id"] = id.jsonValue }
         if let day { record["day"] = day.jsonValue }
         if let kind { record["kind"] = kind.jsonValue }
-        if let text { record["text"] = text.jsonValue }
+        record["text"] = text.wireValue
         if let createdAt { record["createdAt"] = createdAt.jsonValue }
         return record
     }
@@ -1247,17 +1293,17 @@ public struct ItemOrder: Axton.RecordOrder {
 
 /// The update operand of a Mutation: identity, then only the fields to change.
 public struct ItemUpdate: Swift.Sendable {
-    public var id: Swift.String
-    public var text: Swift.String??
+    public var id: Foundation.UUID
+    public var text: Axton.FieldValue<Swift.String>
 
-    public init(id: Swift.String, text: Swift.String?? = nil) {
+    public init(id: Foundation.UUID, text: Axton.FieldValue<Swift.String> = .omitted) {
         self.id = id
         self.text = text
     }
 
     var record: Axton.Record {
         var record: Axton.Record = ["id": id.jsonValue]
-        if let text { record["text"] = text.jsonValue }
+        record["text"] = text.wireValue
         return record
     }
 }
@@ -1272,7 +1318,7 @@ extension Item: ItemCreateInput {
 }
 
 public struct ItemCreate: ItemCreateInput {
-    public var id: Swift.String?
+    public var id: Foundation.UUID?
     public var day: Swift.String
     public var kind: ItemKind
     public var text: Swift.String?
@@ -1280,7 +1326,7 @@ public struct ItemCreate: ItemCreateInput {
 
     /// `id` and `createdAt` have schema defaults and may be omitted.
     public init(
-        id: Swift.String? = nil, day: Swift.String, kind: ItemKind,
+        id: Foundation.UUID? = nil, day: Swift.String, kind: ItemKind,
         text: Swift.String?, createdAt: Foundation.Date? = nil
     ) {
         self.id = id
@@ -1304,10 +1350,10 @@ public struct Attachment: Axton.Model, Swift.Identifiable {
     public typealias ModelFilter = AttachmentFilter
     public typealias ModelOrder = AttachmentOrder
 
-    public var id: Swift.String
-    public var itemId: Swift.String
+    public var id: Foundation.UUID
+    public var itemId: Foundation.UUID
 
-    public init(id: Swift.String, itemId: Swift.String) {
+    public init(id: Foundation.UUID, itemId: Foundation.UUID) {
         self.id = id
         self.itemId = itemId
     }
@@ -1320,16 +1366,16 @@ public struct Attachment: Axton.Model, Swift.Identifiable {
 }
 
 public struct AttachmentIdentity: Axton.RecordCodable, Swift.Hashable {
-    public var id: Swift.String
-    public init(id: Swift.String) { self.id = id }
+    public var id: Foundation.UUID
+    public init(id: Foundation.UUID) { self.id = id }
     public init(record: Axton.Record) throws { id = try record.value("id") }
     public var record: Axton.Record { ["id": id.jsonValue] }
 }
 
 public struct AttachmentFilter: Axton.RecordFilter {
-    public var id: Swift.String?
-    public var itemId: Swift.String?
-    public init(id: Swift.String? = nil, itemId: Swift.String? = nil) {
+    public var id: Foundation.UUID?
+    public var itemId: Foundation.UUID?
+    public init(id: Foundation.UUID? = nil, itemId: Foundation.UUID? = nil) {
         self.id = id
         self.itemId = itemId
     }
@@ -1449,10 +1495,12 @@ public struct GeneratedClient: Swift.Sendable {
         at file: Foundation.URL,
         stream: Swift.String,
         connection: Axton.ConnectionConfiguration? = nil,
-        prerequisites: [Swift.String: Axton.PrerequisiteHandler] = [:]
+        prerequisites: [Swift.String: Axton.PrerequisiteHandler] = [:],
+        onReport: (@Sendable (Axton.ClientReport) -> Swift.Void)? = nil
     ) async throws -> GeneratedClient {
         GeneratedClient(client: try await Axton.Client.open(
-            at: file, schema: schema, stream: stream, connection: connection, prerequisites: prerequisites))
+            at: file, schema: schema, stream: stream, connection: connection, prerequisites: prerequisites,
+            onReport: onReport))
     }
 
     public var models: LiveModels { LiveModels(client) }
@@ -1475,8 +1523,8 @@ The Rust core asks its host to do all I/O as "effects" (survey §1). The Swift c
 
 | Area | What | With |
 | --- | --- | --- |
-| HTTP | `POST` to `/sync/handshake`, `/sync/mutations`, `/sync/pull`, `/sync/actions`, `/sync/fetch` (effect routes `handshake`, `push`, `pull`, `action`, `fetch`), with `Authorization: Bearer <token>`, `Content-Type: application/json` and the app's headers. 2xx answers the body text. A response with header `axton-admission: refused` is an admission refusal carrying status and body; otherwise 401 is "authentication expired"; any other status is a failure with that status. | One `URLSession` per connection with an ephemeral configuration: no cookies, no cache. Not a background session. |
-| WebSocket | Opens `/sync/live` with the same headers, sends the subscribe message Rust supplies, delivers text frames to Rust in order. Buffers at most 128 frames or 8 MiB and reports overflow; refuses frames over 8 MiB. Reports the end of the socket with the status when one is known. These are the Dart client's limits ([live.dart][live], `bufferedFrames`, `bufferedBytes`, `maxFrameLength`). | `URLSessionWebSocketTask` |
+| HTTP | `POST` to `/sync/handshake`, `/sync/mutations`, `/sync/pull`, `/sync/actions`, `/sync/fetch` (effect routes `handshake`, `push`, `pull`, `action`, `fetch`), with `Authorization: Bearer <token>`, `Content-Type: application/json` and the app's headers. 2xx answers the body as text. A response with header `axton-admission: refused` is an admission refusal carrying status and body; otherwise 401 is "authentication expired"; any other status is a failure with that status. | One `URLSession` per connection with an ephemeral configuration: no cookies, no cache. Not a background session. |
+| WebSocket | Opens `/sync/live` with the same headers, reports that it opened, sends the subscribe message Rust supplies, delivers text frames to Rust in order. Sets `maximumMessageSize` to 8 MiB (the default is 1 MiB). Buffers at most 128 frames or 8 MiB and reports overflow. These are the Dart client's limits ([live.dart][live], `bufferedFrames`, `bufferedBytes`, `maxFrameLength`). Reports the end of the socket as in [§4.10](#410-bridge-mapping-and-runtime-rules), rule 7. | `URLSessionWebSocketTask` |
 | Timers | Answers each `timer {millis}` effect when it fires. All of Rust's deadlines, backoff and prerequisite retries wait on this. | `Task.sleep` on `ContinuousClock`, which keeps counting while the app is suspended, so an overdue timer fires as soon as the app runs again. |
 | Credentials | Calls `token` for each request and socket. Calls `refreshCredentials` once per `refreshAuth` effect and reports success, `CredentialRefused` (with its status) or a transient failure. Rust decides when to refresh and what to retry. | |
 | Prerequisites | Runs the handler registered for the task's name, one at a time, and reports success, `PrerequisiteRetry` or failure. | |
@@ -1495,7 +1543,7 @@ The Rust core asks its host to do all I/O as "effects" (survey §1). The Swift c
 | The backend URL, the token and how to renew it | `ConnectionConfiguration`. The app stores credentials (Keychain); the client stores none. |
 | Extra headers | `headers`, for example platform and build for the backend's `admit`. |
 | Uploads and other prerequisite work | `prerequisites:` of `open`. A handler must tolerate running again after a crash. |
-| Reaction to reports | `onReport`: show "update required" on `.admissionRefused`; log the rest. |
+| Reaction to reports | `onReport:` of `open`: show "update required" on `.admissionRefused`; log the rest. |
 | Foreground and background | Call `connection.resume()` then `wake()` when the scene becomes active. When it enters the background, call `pause()`; to let queued Mutations upload first, hold a `UIApplication` background task and pause when `outbound.watchPendingCount()` reaches zero or the time expires. Without any of this the client still recovers: iOS suspends the process, the socket dies, and on return Rust's timers fire and it reconnects with its normal backoff; `wake()` only removes the wait. |
 | App Transport Security | An `http://` backend (local development) needs an ATS exception in the app's `Info.plist`. |
 | App groups | `Client.configureApplicationData(at:)` before the first `open`, if the Store lives in a shared container. One owner per file still applies: an extension cannot open a Store the app has open. |
@@ -1538,7 +1586,7 @@ func logItems(_ client: GeneratedClient, day: String) async throws {
     for try await items in client.models.item.watch(where: .init(day: day)) {
         print(items.count)
     }
-    _ = try await client.models.item.attachments(ItemIdentity(id: "1"))
+    _ = try await client.models.item.attachments(ItemIdentity(id: UUID()))
     _ = try await client.models.item.query(where: .init(text: .null), orderBy: [.init(.createdAt, descending: true)], limit: 20)
 }
 
@@ -1563,7 +1611,7 @@ func addNote(_ client: GeneratedClient, day: String, text: String) async {
 
 // Example 3: a transaction.
 
-func clearText(_ client: GeneratedClient, id: String) async throws {
+func clearText(_ client: GeneratedClient, id: UUID) async throws {
     let call = try await client.transaction { tx in
         guard let current = try await tx.models.item.get(ItemIdentity(id: id)), current.text != nil else {
             return nil as Call<Void>?
@@ -1571,6 +1619,13 @@ func clearText(_ client: GeneratedClient, id: String) async throws {
         return try await tx.mutations.editItem(EditItemInput(item: .init(id: id, text: .null)))
     }
     try await call?.value
+}
+
+/// A nullable field in an update: set it, clear it, or leave it out.
+func editNote(_ client: GeneratedClient, id: UUID, draft: String?) async throws {
+    _ = try await client.mutations.editItem(EditItemInput(item: .init(id: id, text: .value("new"))))
+    _ = try await client.mutations.editItem(EditItemInput(item: .init(id: id, text: .of(draft))))
+    _ = try await client.mutations.editItem(EditItemInput(item: .init(id: id)))
 }
 
 // Host wiring.
@@ -1585,17 +1640,17 @@ func openClient(session: AppSession) async throws -> GeneratedClient {
             url: URL(string: "https://api.example.com")!,
             token: { try await session.accessToken() },
             headers: ["x-app-build": "42"],
-            refreshCredentials: { try await session.refresh() },
-            onReport: { report in
-                if case .admissionRefused = report { Task { @MainActor in session.requireUpdate() } }
-            }
+            refreshCredentials: { try await session.refresh() }
         ),
         prerequisites: [
             "Uploaded": { arguments in
                 let key: String = try arguments.value("key")
                 try await session.upload(key)
             }
-        ]
+        ],
+        onReport: { report in
+            if case .admissionRefused = report { Task { @MainActor in session.requireUpdate() } }
+        }
     )
 }
 
@@ -1636,26 +1691,29 @@ What the three examples rely on:
 2. **Optimistic write.** `addItem` returns when the local transaction committed, so the row is on screen before any network. `call.value` is optional. Offline it does not fail; it waits. An app usually does not await it in the UI and shows refusals from `client.client.rejections.watch()` instead, which also covers refusals that arrive after a restart.
 3. **Transaction.** The read and the Mutation see one snapshot and commit together. The `Call` the body returns is provisional inside the body and committed once `transaction` returns.
 
+`editNote` shows the three ways to write a nullable field.
+
 ## 8. Open questions and risks
 
-Each has a recommendation. None blocks AXTON-28 or AXTON-29 from starting.
+Each has a recommendation. None blocks AXTON-28 or AXTON-29 from starting. The minimum OS version ([§3.11](#311-minimum-os-version)) and the `uuid` type ([§3.8](#38-wire-values-are-jsonvalue-not-codable)) are decided.
 
 | # | Question or risk | Recommendation |
 | --- | --- | --- |
-| 1 | **Minimum OS.** The Most Days app's deployment target was not available to this design. | Keep iOS 17. If the app already targets iOS 18 or later, raising the minimum is free; nothing in the interface would change. |
-| 2 | **`uuid` as `String` or `UUID`.** `UUID.uuidString` is upper case, and other clients and the server may write lower case. Identity is compared as text, so a round trip through `UUID` could change a record's identity. | `String` in the first version, as in Dart and TypeScript. The app creates ids with `UUID().uuidString.lowercased()` or leaves them to schema defaults. Revisit only with a rule in the Rust core that normalizes case. |
-| 3 | **A refused WebSocket upgrade.** Dart writes the upgrade by hand to read the status, the `axton-admission` header and the body. Whether `URLSessionWebSocketTask` exposes the status and headers of a non-101 answer was not tested; the body is not available. | AXTON-29 tests it first. Expected result: status and headers through `task.response`, no body. Report the refusal with an empty body. If even the status is missing, accept the React Native limit: the refusal arrives with the next HTTP request. Do not write a socket by hand on `Network.framework` for the first version. |
-| 4 | **`Task.detached` inside a transaction body** escapes the task-local check (§3.10) and can deadlock. | Document it. Do not try to detect it. |
-| 5 | **Proving the client layer.** The survey's main risk stands: no shared conformance suite exists. | AXTON-29 writes its unit tests against a fake bridge and fake transport and replays `fixtures/bridge/envelopes.json`, as the Dart package does. The public interface here needs no test seam for that; the seams are internal. |
-| 6 | **Decode cost.** Every row crosses as JSON and is decoded into `JSONValue` and then a struct. A day page is tens of rows; a large first Bootstrap is not delivered through watches. | Accept. Measure in AXTON-31 with the example app. Splice delivery already limits decoding to changed rows. |
-| 7 | **Whole-array replacement in SwiftUI.** Each change assigns a new array. | Accept. `List` diffs by `id`, and Models are `Hashable`, so unchanged rows are not re-rendered when row views take the model as their input. |
-| 8 | **Swift output on by default or opt-in.** The compiler has no target selection and a test asserts the exact output file list (survey §3). | Opt-in flag, output file `generated.swift`. Existing users' output directories do not change. AXTON-28 decides the flag's name. |
-| 9 | **Reserved names** (§5.2 rules 1 and 3) reject a few names for Swift that TypeScript and Dart accept. | Apply them only when Swift output is requested, with an error that names the Swift rule. |
-| 10 | **Background helper.** Every app will write the same scene-phase code (§6). | Not in module `Axton`. Put it in the example app (AXTON-31); promote it to a small optional `AxtonUI` product if it turns out identical across apps. |
-| 11 | **Public transport seam.** An app may need certificate pinning or a custom proxy, which needs its own `URLSession` configuration or delegate. | Not in the first version. Add a `URLSessionConfiguration` parameter to `ConnectionConfiguration` when an app asks. |
-| 12 | **`Codable` conformance for Models**, for an app's own caching or debugging. | Not generated. An app can add it in an extension; nothing in AXTON needs it. |
-| 13 | **Diagnostics trace and `actionCompletions`** are not in the first version (§2). | Add when needed. Both are additions and break nothing. |
-| 14 | **Two SQLite copies.** The core bundles SQLite and exports `sqlite3_*` (survey §1, gap 2). | Outside this interface. AXTON-27 checks it against what the app links. |
+| 1 | **A refused WebSocket upgrade.** Dart writes the upgrade by hand to read the status, the `axton-admission` header and the body. Whether `URLSessionWebSocketTask` exposes the status and headers of a non-101 answer was not tested; the body is not available. | AXTON-29 tests it first. Expected result: status and headers through `task.response`, no body. Report the refusal with an empty body. If even the status is missing, accept the React Native limit: the refusal arrives with the next HTTP request. Do not write a socket by hand on `Network.framework` for the first version. |
+| 2 | **`Task.detached` inside a transaction body** escapes the task-local check (§3.10) and can deadlock. | Document it. Do not try to detect it. |
+| 3 | **Proving the client layer.** The survey's main risk stands: no shared conformance suite exists. | AXTON-29 writes its unit tests against a fake bridge and fake transport and replays `fixtures/bridge/envelopes.json`, as the Dart package does. The public interface here needs no test seam for that; the seams are internal. |
+| 4 | **Decode cost.** Every row crosses as JSON and is decoded into `JSONValue` and then a struct. A day page is tens of rows; a large first Bootstrap is not delivered through watches. | Accept. Measure in AXTON-31 with the example app. Splice delivery already limits decoding to changed rows. |
+| 5 | **Whole-array replacement in SwiftUI.** Each change assigns a new array. | Accept. `List` diffs by `id`, and Models are `Hashable`, so unchanged rows are not re-rendered when row views take the model as their input. |
+| 6 | **Swift output on by default or opt-in.** The compiler has no target selection and a test asserts the exact output file list (survey §3). | Opt-in flag, output file `generated.swift`. Existing users' output directories do not change. AXTON-28 decides the flag's name. |
+| 7 | **Reserved names** (§5.2 rules 1 and 3) reject a few names for Swift that TypeScript and Dart accept. | Apply them only when Swift output is requested, with an error that names the Swift rule. |
+| 8 | **Background helper.** Every app will write the same scene-phase code (§6). | Not in module `Axton`. Put it in the example app (AXTON-31); promote it to a small optional `AxtonUI` product if it turns out identical across apps. |
+| 9 | **Public transport seam.** An app may need certificate pinning or a custom proxy, which needs its own `URLSession` configuration or delegate. | Not in the first version. Add a `URLSessionConfiguration` parameter to `ConnectionConfiguration` when an app asks. |
+| 10 | **`Codable` conformance for Models**, for an app's own caching or debugging. | Not generated. An app can add it in an extension; nothing in AXTON needs it. |
+| 11 | **Diagnostics trace and `actionCompletions`** are not in the first version (§2). | Add when needed. Both are additions and break nothing. |
+| 12 | **Two SQLite copies.** The core bundles SQLite and exports `sqlite3_*` (survey §1, gap 2). | Outside this interface. AXTON-27 checks it against what the app links. |
+| 13 | **The Store's file lock and `close()`.** By the source, `runtimeClosed` is published after the Store's worker thread is joined ([actor.rs](../../../bindings/common/src/actor.rs), end of `run`), so the lock is released when `close()` returns. Not tested. `detach` alone does not wait, so a released-without-close client may still hold the file for a moment. | AXTON-29 tests reopening the same file right after `close()`. If it fails, `close()` must wait for the release. |
+| 14 | **Follow-up to AXTON-27:** the package states tools 5.9, iOS 15 and macOS 12, in `Package.swift`, its README and the package notes. | Change them when AXTON-29 adds the `Axton` target ([§3.13](#313-package-and-modules)). |
+| 15 | **Follow-up outside Swift:** the Dart and TypeScript hosts never send `opened`, so by the source their subscription status cannot reach `live`. Not observed running. By the source the Dart host also keeps the socket open after `overflow`, which nothing later cancels. | A separate issue for those two hosts. |
 
 ## 9. Verification
 
@@ -1663,22 +1721,27 @@ Each has a recommendation. None blocks AXTON-28 or AXTON-29 from starting.
 
 | Command | Result |
 | --- | --- |
-| `swift build` (Swift 6.4.2, tools version 6.0, Swift 6 language mode, `platforms: [.iOS(.v17), .macOS(.v14)]`, host macOS 27.2 arm64) | Build complete, no errors, no warnings |
-| `swift build --triple arm64-apple-ios17.0-simulator --sdk <iphonesimulator SDK>` | Build complete, no errors |
+| `swift build` (Swift 6.4.2, tools version 6.0, Swift 6 language mode, `platforms: [.iOS(.v18), .macOS(.v15)]`, host macOS 27.2 arm64) | Build complete, no errors, no warnings |
+| `swift build --triple arm64-apple-ios18.0-simulator --sdk <iphonesimulator SDK>` | Build complete, no errors |
 
-This proves that the signatures are valid Swift 6, that the `Sendable` and isolation choices are consistent with each other, that generated code can be written against §5.1 alone, and that the examples type-check, including `.null`, the `@State` `LiveQuery` in a view initializer and the transaction closure. It proves nothing about behavior: no function has a body.
+This proves that the signatures are valid Swift 6, that the `Sendable` and isolation choices are consistent with each other, that generated code can be written against §5.1 alone, and that the examples type-check, including the `FieldValue` call sites, the `@State` `LiveQuery` in a view initializer and the transaction closure. It proves nothing about behavior: no function has a body.
+
+A separate check confirmed that passing a `String?` variable for a nullable field (`ItemUpdate(id: id, text: draft)`) does not compile. The scratch package stands alone: it was not built against the real `AxtonMobile` target.
 
 **Read, not executed.**
 
 - The Dart client: `lib/axton.dart`, the files under `lib/src/api/` (`diagnostics.dart` in part), `lib/src/bindings/connection.dart`, `lib/src/bindings/live.dart` up to line 330, and in `lib/src/bindings/bridge.dart` the library loading, the drain loop, routing, effects, transactions and close (lines 90-300 and 440-978).
 - [integration/generated-api/generated.dart][generated], in full, as the example of Dart emitter output.
 - The website pages [client-api.md](../../../website/docs/frontend/client-api.md) and [runtime.md](../../../website/docs/frontend/runtime.md), for documented behavior and error codes.
-- [client_bridge/mod.rs](../../../crates/protocols/src/client_bridge/mod.rs), for commands, events, effects and the absence of a cancel command; `crates/client/src/sync/status.rs` for the shape of `syncState()`.
+- [client_bridge/mod.rs](../../../crates/protocols/src/client_bridge/mod.rs), for commands, events, effects and the absence of a cancel command; `crates/client/src/sync/status.rs` for the shape of `syncState()`; `sync/downlink.rs`, `runtime/observers.rs`, `runtime/tasks.rs`, `core/src/schema.rs` and `bindings/common/src/actor.rs` for the socket events, registrations, reset, UUIDs and detach.
+- The socket effect of the TypeScript host (`client-js/bindings/connection.mts`) and the merged `bindings/swift` package.
 - The table and rules of §4.10 come from those sources. They were not compared against `envelopes.json` message by message.
 
-**Not checked.**
+**Not checked. AXTON-29 should test the first two before building on them.**
 
+- What `URLSessionWebSocketTask` exposes on a refused upgrade.
+- Whether the Store's file lock is released before `close()` returns.
+- `ContinuousClock` across suspension on a device, the task-local scheme under real concurrency, and the ownership design of §4.10 rule 11.
 - Any behavior of a Swift client; none exists.
-- `URLSessionWebSocketTask` on a refused upgrade, `ContinuousClock` across suspension on a device, and the task-local scheme under real concurrency. These are AXTON-29's first experiments.
-- The TypeScript client was not read. Where the website describes TypeScript and Dart differently, this design follows Dart.
-- Line numbers in §2 are at commit `fdf3c656`.
+- The rest of the TypeScript client was not read. Where the website describes TypeScript and Dart differently, this design follows Dart.
+- Line numbers in §2 to §4 are at commit `41f0ff7f`; the Dart, TypeScript and Rust sources they point to did not change from `fdf3c656`.

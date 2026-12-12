@@ -170,25 +170,38 @@ enum AxtonDate {
   /// four-digit wire form can write.
   static let range: ClosedRange<Int64> = -62_167_219_200_000...253_402_300_799_999
 
+  /// 1970-01-01 in milliseconds after 2001-01-01, `Date`'s own reference.
+  private static let referenceOffset: Int64 = 978_307_200_000
+
   /// A date outside `range` (`Date.distantFuture` is inside) is clamped to
   /// its nearest end, so converting never traps; NaN, which `Date` can hold,
   /// becomes the lower end.
   ///
-  /// A `Date` is a `Double` of seconds since 2001, so a whole millisecond far
-  /// from 1970 may come back a few ulps below itself (1899-12-31T23:59:59.999
-  /// as ….998999…). A value within four ulps of a whole millisecond is that
-  /// millisecond; anything else is truncated.
+  /// A `Date` holds a `Double` of seconds since 2001, so the conversion
+  /// works from that value, and the 1970 offset is added as an integer. A
+  /// whole millisecond comes back within a rounding error of itself: one ulp
+  /// of the seconds since 2001 when `date(_:)` made it, two of the seconds
+  /// since 1970 when `Date(timeIntervalSince1970:)` did. A value that close to
+  /// a whole millisecond is that millisecond; anything else is truncated.
+  /// Every millisecond of the wire range round-trips either way.
   static func milliseconds(_ date: Date) -> Int64 {
-    let exact = date.timeIntervalSince1970 * 1000
+    let seconds = date.timeIntervalSinceReferenceDate
+    let exact = seconds * 1000
     let nearest = exact.rounded()
-    let millis = abs(exact - nearest) <= exact.ulp * 4 ? nearest : exact.rounded(.down)
-    guard millis >= Double(range.lowerBound) else { return range.lowerBound }
-    guard millis <= Double(range.upperBound) else { return range.upperBound }
-    return Int64(millis)
+    let since1970 = seconds + Double(referenceOffset / 1000)
+    let tolerance = max(seconds.ulp, since1970.ulp * 2) * 1000 + exact.ulp
+    let millis = abs(exact - nearest) <= tolerance ? nearest : exact.rounded(.down)
+    let lower = Double(range.lowerBound - referenceOffset)
+    let upper = Double(range.upperBound - referenceOffset)
+    guard millis >= lower else { return range.lowerBound }
+    guard millis <= upper else { return range.upperBound }
+    return Int64(millis) + referenceOffset
   }
 
+  /// `milliseconds` since 1970, as the `Date` nearest to it: one rounding,
+  /// from an exact integer.
   static func date(_ milliseconds: Int64) -> Date {
-    Date(timeIntervalSince1970: Double(milliseconds) / 1000)
+    Date(timeIntervalSinceReferenceDate: Double(milliseconds - referenceOffset) / 1000)
   }
 
   /// Formats `milliseconds`, which `milliseconds(_:)` keeps within `range`.

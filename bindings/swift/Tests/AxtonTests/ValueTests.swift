@@ -251,6 +251,37 @@ import Testing
     #expect(wrong.isEmpty, "\(wrong.prefix(5))")
   }
 
+  /// Every millisecond survives read-then-write unchanged: text → `Date` →
+  /// text, and a `Date` made from seconds since 1970 → text. Exhaustive over
+  /// whole seconds on both sides of 1900, 1960, 1970, 1980, 2001 and 2100,
+  /// then 200,000 seeded random milliseconds across 0001–9999.
+  @Test func everyMillisecondRoundTripsUnchanged() throws {
+    var wrong: [String] = []
+    func check(_ millis: Int64) {
+      let text = AxtonDate.format(millis)
+      guard let parsed = AxtonDate.parse(text), parsed == millis else {
+        wrong.append("parse \(text)")
+        return
+      }
+      let read = AxtonDate.date(parsed)
+      if AxtonDate.milliseconds(read) != millis { wrong.append("read \(text)") }
+      if AxtonDate.milliseconds(read.axtonPrecision) != millis { wrong.append("precision \(text)") }
+      let made = Date(timeIntervalSince1970: Double(millis) / 1000)
+      if AxtonDate.milliseconds(made) != millis { wrong.append("made \(text)") }
+    }
+    for year: Int64 in [1900, 1960, 1970, 1980, 2001, 2100] {
+      let start = AxtonDate.days(year: year, month: 1, day: 1) * 86_400_000
+      for millis in (start - 3000)..<(start + 3000) { check(millis) }
+    }
+    var generator = SplitMix64(seed: 0xA87_7029)
+    let first = AxtonDate.days(year: 1, month: 1, day: 1) * 86_400_000
+    let last = AxtonDate.range.upperBound
+    for _ in 0..<200_000 {
+      check(first + Int64(generator.next() % UInt64(last - first + 1)))
+    }
+    #expect(wrong.isEmpty, "\(wrong.count) wrong, first \(wrong.prefix(5))")
+  }
+
   /// The parser's nesting limit is real: 128 levels parse and encode, 129
   /// do not, without exhausting the stack (debug builds and TSan included).
   @Test func nestingIsLimitedTo128LevelsBothWays() async throws {
@@ -291,5 +322,18 @@ import Testing
     #expect(shape(#"[{"a":1}] x"#) == [#"{"a":1}"#, "error"])
     #expect(shape(#"{"a":1}"#) == ["error"])
     #expect(shape("") == ["error"])
+  }
+}
+
+/// A seeded generator, so a failing sample can be reproduced.
+struct SplitMix64: RandomNumberGenerator {
+  private var state: UInt64
+  init(seed: UInt64) { state = seed }
+  mutating func next() -> UInt64 {
+    state &+= 0x9E37_79B9_7F4A_7C15
+    var z = state
+    z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+    return z ^ (z >> 31)
   }
 }

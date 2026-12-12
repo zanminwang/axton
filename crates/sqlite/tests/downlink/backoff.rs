@@ -533,3 +533,35 @@ fn every_failure_kind_shares_one_counter_whatever_succeeds_in_between() {
         ]
     );
 }
+
+#[test]
+fn a_long_healthy_socket_restarts_the_backoff_for_the_next_failure() {
+    // An outage leaves the counter at the cap; the client then recovers and
+    // its socket stays up idle for an hour without ending.
+    let (_directory, mut server) = server(0);
+    for _ in 0..8 {
+        server.handshake_fails();
+        server.retry();
+    }
+    server.handshake_ok();
+    server.socket_admitted();
+    server.wait(3_600_000);
+    // A local write; its push fails once.
+    let call = server
+        .runtime
+        .client()
+        .transaction(|tx| {
+            tx.submit_mutation(
+                "Write",
+                1,
+                json!({"entry": {"id": "e", "text": "e", "note": null}}),
+            )
+        })
+        .unwrap();
+    server.mutation = Some(call.ordinal);
+    server.control.wake();
+    server.run_store();
+    let (push, _) = server.take_http(HttpRoute::Push);
+    server.fail(&push, "push unavailable");
+    assert_eq!(server.retry(), 500);
+}

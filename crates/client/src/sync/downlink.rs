@@ -50,8 +50,11 @@ pub struct Control {
     /// healthy for `HEALTHY_SOCKET_MS`. The handshake and the socket's
     /// acknowledgement frame are neutral: they succeed on every reconnect.
     failures: u32,
-    /// When the current socket's acknowledgement frame arrived.
+    /// When the current socket's acknowledgement frame arrived. A failure
+    /// sets the retry timer, whose handshake clears it.
     socket_acked_at: Option<u64>,
+    /// The latest `now` passed to `receive` or `report`.
+    clock: u64,
     epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     refresh_auth: bool,
     refreshing: bool,
@@ -84,6 +87,7 @@ impl Control {
             waiting_push: None,
             failures: 0,
             socket_acked_at: None,
+            clock: 0,
             epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             refresh_auth: false,
             refreshing: false,
@@ -208,6 +212,7 @@ impl Control {
             .collect()
     }
     pub fn receive(&mut self, id: &str, outcome: EffectOutcome, now: u64) -> Result<()> {
+        self.clock = now;
         let Some(flight) = self.flights.get(id).cloned() else {
             return Ok(());
         };
@@ -256,11 +261,6 @@ impl Control {
                 self.refresh_waiters.clear();
             }
             self.flights.remove(id);
-            if matches!(flight, Flight::Socket) {
-                // Bindings report every end of a socket, a normal close
-                // included, as a failed result.
-                self.socket_ended(now);
-            }
             let (message, status) = outcome
                 .error
                 .map_or(("network failed".into(), None), |e| (e.message, e.status));
@@ -291,7 +291,6 @@ impl Control {
                 SocketEvent::Closed | SocketEvent::Overflow => {
                     self.flights.remove(id);
                     self.live = false;
-                    self.socket_ended(now);
                     // Missing socket fragments cannot be fetched from a server
                     // cache. Retire incomplete ordinary responses immediately;
                     // repair reconstructs current state from committed B/C.
@@ -312,7 +311,7 @@ impl Control {
                             stream: self.context.stream.clone(),
                         })?;
                         // Sent first on every socket: neutral, but it starts
-                        // the window `socket_ended` measures.
+                        // the health window `retry_status` measures.
                         self.socket_acked_at.get_or_insert(now);
                         self.delivery_head = self.delivery_head.max(ack.head);
                         // The socket handshake reports the generation too; one
@@ -463,18 +462,6 @@ impl Control {
             _ => Ok(()),
         }
     }
-    /// The socket ended. If the server acknowledged it and it then stayed up
-    /// for `HEALTHY_SOCKET_MS` with no failure pending, the end is routine (an
-    /// idle timeout, a deploy): reset, so the reconnect waits the base delay.
-    fn socket_ended(&mut self, now: u64) {
-        let healthy = self
-            .socket_acked_at
-            .take()
-            .is_some_and(|at| now.saturating_sub(at) >= HEALTHY_SOCKET_MS);
-        if healthy && !self.flights.values().any(|f| matches!(f, Flight::Retry)) {
-            self.failures = 0;
-        }
-    }
     fn retry(&mut self, message: String) {
         self.retry_status(message, None)
     }
@@ -483,6 +470,16 @@ impl Control {
             diagnostic: Diagnostic::Error { message, status },
         });
         if self.connected && !self.flights.values().any(|f| matches!(f, Flight::Retry)) {
+            // A socket acknowledged at least `HEALTHY_SOCKET_MS` ago with no
+            // failure since proved the connection healthy, however long ago
+            // the last failure was: this failure, the socket's own end (an
+            // idle timeout, a deploy) included, starts from the base delay.
+            if self
+                .socket_acked_at
+                .is_some_and(|at| self.clock.saturating_sub(at) >= HEALTHY_SOCKET_MS)
+            {
+                self.failures = 0;
+            }
             self.failures = self.failures.saturating_add(1);
             let millis = (250u64.saturating_mul(1u64 << self.failures.min(7))).min(30000);
             self.effect(Flight::Retry, Operation::Timer { millis });
@@ -503,6 +500,7 @@ impl Control {
         self.retry(message)
     }
     pub fn report(&mut self, report: StoreReport, now: u64) -> Result<()> {
+        self.clock = now;
         match report {
             StoreReport::Obsolete => return Ok(()),
             StoreReport::Guarded { fence, report } => {

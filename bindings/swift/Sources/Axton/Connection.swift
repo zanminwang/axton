@@ -77,6 +77,13 @@ public final class Connection: Sendable {
   /// Stop this connection for good. The client stays open. Idempotent.
   public func close() async {
     guard !markStopped(), let bridge = bridge.value else { return }
+    if bridge.insideOpenTransaction {
+      // `stop` would wait behind the transaction whose body runs here: send
+      // it without waiting; the handle is stopped already.
+      await bridge.send(["kind": .string("connection"), "event": .string("stop")])
+      await bridge.uninstall(self)
+      return
+    }
     // A closed runtime already stopped everything.
     _ = try? await bridge.task(["kind": .string("connection"), "event": .string("stop")], cancellable: false)
     await bridge.uninstall(self)
@@ -96,6 +103,9 @@ public final class Connection: Sendable {
   private func control(_ event: String) async throws {
     guard !stopped.withLock({ $0 }) else { return }
     guard let bridge = bridge.value else { throw AxtonError.closed }
+    if bridge.insideOpenTransaction {
+      throw AxtonError(.transactionActive, message: AxtonError.Code.transactionActive.rawValue)
+    }
     _ = try await bridge.task(["kind": .string("connection"), "event": .string(event)], cancellable: false)
   }
 }

@@ -43,10 +43,19 @@ public final class Call<Output: Sendable>: Sendable {
 final class CallCore: Sendable {
   let id: String
   private let decode: @Sendable (JSONValue) throws -> any Sendable
-  private let state = Mutex(State())
+  private let state: Mutex<State>
   private let registry: WeakReference<Bridge>
 
+  /// Where the Call stands against the local transaction that submitted it.
+  /// A Call from `Client.submitMutation` is committed when its handle exists;
+  /// one from a transaction is provisional until the runtime announces the
+  /// commit or the rollback that decides it (`transactionCallState`).
+  enum Lifecycle {
+    case provisional, committed, rolledBack
+  }
+
   private struct State {
+    var lifecycle: Lifecycle
     var outcome: Result<any Sendable, any Error>?
     var status = CallStatus.pending
     var waiters: [Int: CheckedContinuation<any Sendable, any Error>] = [:]
@@ -55,11 +64,13 @@ final class CallCore: Sendable {
   }
 
   init(
-    id: String, registry: Bridge?, decode: @escaping @Sendable (JSONValue) throws -> any Sendable
+    id: String, registry: Bridge?, provisional: Bool = false,
+    decode: @escaping @Sendable (JSONValue) throws -> any Sendable
   ) {
     self.id = id
     self.decode = decode
     self.registry = WeakReference(registry)
+    state = Mutex(State(lifecycle: provisional ? .provisional : .committed))
   }
 
   deinit {
@@ -69,6 +80,21 @@ final class CallCore: Sendable {
   }
 
   var status: CallStatus { state.withLock { $0.status } }
+  var lifecycle: Lifecycle { state.withLock { $0.lifecycle } }
+
+  /// `transactionCallState`: the commit made a provisional Call durable, or
+  /// a rollback discarded it, and then it never becomes sendable.
+  func transition(rolledBack: Bool) {
+    state.withLock { state in
+      guard state.lifecycle == .provisional else { return }
+      if rolledBack {
+        state.lifecycle = .rolledBack
+        state.status = .failed
+      } else {
+        state.lifecycle = .committed
+      }
+    }
+  }
 
   /// `callCompleted` (or a `callCompletion` answer): `{"status":"succeeded",
   /// "result"}` or `{"status":"failed","code","execution"}`. A result that
@@ -94,15 +120,23 @@ final class CallCore: Sendable {
     settle(settled, status: status)
   }
 
-  /// The client closed: waits end with `client.closed`. The Mutation is still
-  /// queued in the Store, so the status stays what it was.
-  func close() {
-    settle(.failure(CallError("client.closed")), status: nil)
+  /// The runtime ended. A committed Call's waits end with `client.closed`;
+  /// its Mutation is still queued in the Store, so the status stays what it
+  /// was. A provisional one can no longer commit: it is rolled back.
+  func end() {
+    let provisional = state.withLock { $0.lifecycle == .provisional }
+    if provisional {
+      transition(rolledBack: true)
+    } else {
+      settle(.failure(CallError("client.closed")), status: nil)
+    }
   }
 
   private func settle(_ outcome: Result<any Sendable, any Error>, status: CallStatus?) {
     let waiters = state.withLock { state -> [CheckedContinuation<any Sendable, any Error>] in
       guard state.outcome == nil else { return [] }
+      // An outcome only exists for a Call whose transaction committed.
+      if state.lifecycle == .provisional { state.lifecycle = .committed }
       state.outcome = outcome
       if let status { state.status = status }
       defer { state.waiters.removeAll() }
@@ -115,8 +149,18 @@ final class CallCore: Sendable {
   /// (`callCompletion`), because the completion event may have passed with
   /// nobody to receive it (design §4.6).
   func wait(bridge: Bridge?) async throws -> any Sendable {
-    if let outcome = state.withLock({ $0.outcome }) { return try outcome.get() }
+    let (lifecycle, settled) = state.withLock { ($0.lifecycle, $0.outcome) }
+    switch lifecycle {
+    case .rolledBack: throw CallError("transaction_rolled_back", execution: .rejected)
+    case .provisional: throw CallError("transaction_uncommitted")
+    case .committed: break
+    }
+    if let settled { return try settled.get() }
     guard let bridge else { throw CallError("client.closed") }
+    // Sync cannot progress behind the transaction whose body waits here.
+    if bridge.insideOpenTransaction {
+      throw AxtonError(.transactionActive, message: AxtonError.Code.transactionActive.rawValue)
+    }
     let ask = state.withLock { state in
       defer { state.asked = true }
       return !state.asked

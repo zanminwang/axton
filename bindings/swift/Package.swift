@@ -24,5 +24,12 @@ let package = Package(
     .target(name: "Axton", dependencies: ["AxtonMobile"]),
     .testTarget(name: "AxtonMobileTests", dependencies: ["AxtonMobile"]),
     .testTarget(name: "AxtonTests", dependencies: ["Axton"]),
+    // The compiler's committed Swift outputs (fixtures/swift/golden, linked
+    // here), each built as its own module against the real `Axton`: a
+    // mismatch between the emitter and this runtime fails the build.
+    // GoldenSampleTests also runs the sample against the Rust core.
+    .testTarget(name: "GoldenSampleTests", dependencies: ["Axton"], path: "Tests/GoldenSample"),
+    .testTarget(name: "GoldenNamesTests", dependencies: ["Axton"], path: "Tests/GoldenNames"),
+    .testTarget(name: "GoldenCompilerTests", dependencies: ["Axton"], path: "Tests/GoldenCompiler"),
   ]
 )

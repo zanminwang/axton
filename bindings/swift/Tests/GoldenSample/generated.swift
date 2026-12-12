@@ -1,0 +1,1 @@
+../../../../fixtures/swift/golden/sample.swift

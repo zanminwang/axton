@@ -15,6 +15,12 @@ struct Answer: Sendable {
 /// task.
 typealias OnValue = @Sendable (isolated Bridge, JSONValue) throws -> (any Sendable)?
 
+/// Runs exactly once with a task's outcome as the runtime decided it, even
+/// when its caller stopped waiting, and also when the task was never
+/// admitted: a transaction's command accounting, a watch's registration, the
+/// end of a `transaction` task. Runs while the completion is dispatched.
+typealias OnSettle = @Sendable (Result<JSONValue, any Error>) -> Void
+
 /// One effect's answer: `{ok: true, value}` or `{ok: false, error}`.
 struct EffectOutcome: Sendable {
   let ok: Bool
@@ -88,6 +94,13 @@ actor Bridge {
   /// `socket`, until the live-sync unit (see `effect(_:)`).
   private var held: Set<String> = []
   private var calls: [String: WeakCall] = [:]
+  /// Registered observers by `observerId`: how each turns a snapshot into an
+  /// element, and where the element goes.
+  private var observers: [String: any ObserverRoute] = [:]
+  /// `callback` effects dispatched to a `transaction` caller and not claimed
+  /// yet. A `cancelEffect` or the end of the runtime removes one, and then
+  /// its body never starts (design §4.10, rule 3).
+  private var callbacks: Set<String> = []
   private var connection: (handle: Connection, transport: HTTPTransport)?
   private(set) var detached = false
   private var closeWaiters: [CheckedContinuation<Void, Never>] = []
@@ -97,9 +110,41 @@ actor Bridge {
   /// Test seam: the wake box, to see that it is freed.
   nonisolated let wakeBox: WeakReference<WakeBox>
 
+  /// The token of the transaction whose body runs now, if any: a call on
+  /// this client from a task bound to it would wait behind the transaction
+  /// that waits for the body (design §3.10).
+  nonisolated let openTransaction = Mutex<UInt64?>(nil)
+
+  /// Whether the current task runs inside this client's open transaction body.
+  nonisolated var insideOpenTransaction: Bool {
+    guard let open = openTransaction.withLock({ $0 }) else { return false }
+    return TransactionContext.current.owned.contains(open)
+  }
+
   private struct Route {
-    let continuation: CheckedContinuation<Answer, any Error>
+    /// The caller's wait; `nil` once it stopped waiting (a cancelled read)
+    /// or for work nobody awaits through it.
+    var continuation: CheckedContinuation<Answer, any Error>?
     let onValue: OnValue?
+    let onSettle: OnSettle?
+    /// A `transaction` task: where its `callback` effect goes.
+    let run: TransactionRun?
+
+    init(
+      continuation: CheckedContinuation<Answer, any Error>?, onValue: OnValue? = nil,
+      onSettle: OnSettle? = nil, run: TransactionRun? = nil
+    ) {
+      self.continuation = continuation
+      self.onValue = onValue
+      self.onSettle = onSettle
+      self.run = run
+    }
+
+    /// Settle once: the accounting first, then the caller.
+    func settle(_ result: Result<Answer, any Error>) {
+      onSettle?(result.map(\.value))
+      continuation?.resume(with: result)
+    }
   }
 
   private struct WeakCall {
@@ -126,8 +171,9 @@ actor Bridge {
       current.handle.markStopped()
       current.transport.session.invalidate()
     }
-    for call in calls.values { call.core?.close() }
-    for route in routes.values { route.continuation.resume(throwing: AxtonError.closed) }
+    for call in calls.values { call.core?.end() }
+    for observer in observers.values { observer.end() }
+    for route in routes.values { route.settle(.failure(AxtonError.closed)) }
     box.takeUnretainedValue().continuation.finish()
     // No wake runs after `detach` returned, so Rust holds no pointer to it.
     box.release()
@@ -165,7 +211,7 @@ actor Bridge {
   /// Register the open's route, then start draining.
   private func start(_ wakes: AsyncStream<Void>) async throws -> JSONValue {
     try await withCheckedThrowingContinuation { continuation in
-      routes["1"] = Route(continuation: continuation, onValue: nil)
+      routes["1"] = Route(continuation: continuation)
       Task.detached { [weak self] in
         for await _ in wakes {
           guard let bridge = self else { return }
@@ -183,48 +229,217 @@ actor Bridge {
   /// awaiting task is cancelled; the runtime still runs it and its answer is
   /// dropped. Otherwise (a write) cancellation is checked before submission
   /// only, so the caller always learns whether the write happened (§3.7).
-  func task(_ command: Record, cancellable: Bool, onValue: OnValue? = nil) async throws -> Answer {
-    try await route(cancellable: cancellable, onValue: onValue) { id in
+  func task(
+    _ command: Record, cancellable: Bool, onValue: OnValue? = nil, onSettle: OnSettle? = nil
+  ) async throws -> Answer {
+    try await route(cancellable: cancellable, onValue: onValue, onSettle: onSettle) { id in
       ["type": .string("task"), "requestId": .string(id), "command": .object(command)]
     }
   }
 
-  private func route(
-    cancellable: Bool, onValue: OnValue?, envelope: (String) -> Record
+  /// One command of the open callback transaction `transactionId`, in the
+  /// savepoint `scope` (`nil` at its top level). `onSettle` runs once with
+  /// the runtime's answer even when a cancelled caller stopped waiting.
+  ///
+  /// A savepoint's `release` or `rollbackSavepoint` passes
+  /// `checksCancellation: false`: closing a scope is bookkeeping a cancelled
+  /// body still needs, or the transaction would end with a savepoint open.
+  func transactionCommand(
+    _ transactionId: String, scope: String?, _ command: Record, cancellable: Bool,
+    checksCancellation: Bool = true, onValue: OnValue? = nil, onSettle: OnSettle? = nil
   ) async throws -> Answer {
-    guard !detached else { throw AxtonError.closed }
-    try Task.checkCancellation()
-    lastRequest += 1
-    let id = String(lastRequest)
-    let message = try JSONValue.object(envelope(id)).encoded()
+    try await route(
+      cancellable: cancellable, checksCancellation: checksCancellation, onValue: onValue,
+      onSettle: onSettle
+    ) { id in
+      var envelope: Record = [
+        "type": .string("transactionCommand"), "requestId": .string(id),
+        "transactionId": .string(transactionId), "command": .object(command),
+      ]
+      if let scope { envelope["scope"] = .string(scope) }
+      return envelope
+    }
+  }
+
+  private func route(
+    cancellable: Bool, checksCancellation: Bool = true, onValue: OnValue?, onSettle: OnSettle?,
+    envelope: (String) -> Record
+  ) async throws -> Answer {
+    let message: (id: String, text: String)
+    do {
+      guard !detached else { throw AxtonError.closed }
+      if checksCancellation { try Task.checkCancellation() }
+      lastRequest += 1
+      let id = String(lastRequest)
+      message = (id, try JSONValue.object(envelope(id)).encoded())
+    } catch {
+      onSettle?(.failure(error))
+      throw error
+    }
     guard cancellable else {
       return try await withCheckedThrowingContinuation { continuation in
-        admit(id, message, Route(continuation: continuation, onValue: onValue))
+        admit(
+          message.id, message.text,
+          Route(continuation: continuation, onValue: onValue, onSettle: onSettle))
       }
     }
     return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
-        admit(id, message, Route(continuation: continuation, onValue: onValue))
+        admit(
+          message.id, message.text,
+          Route(continuation: continuation, onValue: onValue, onSettle: onSettle))
       }
     } onCancel: {
-      Task { await self.abandon(id) }
+      Task { await self.abandon(message.id) }
     }
   }
 
-  /// Register the route before admission; a refusal removes and fails it.
-  private func admit(_ id: String, _ message: String, _ route: Route) {
+  /// Submit `command` as a task nobody awaits: an `unwatch`, a
+  /// `watchSnapshot`. Synchronous, so it can be sent while an event is
+  /// dispatched. Answers whether it was admitted.
+  @discardableResult
+  func send(_ command: Record, onSettle: OnSettle? = nil) -> Bool {
+    guard !detached else {
+      onSettle?(.failure(AxtonError.closed))
+      return false
+    }
+    lastRequest += 1
+    let id = String(lastRequest)
+    let envelope: Record = ["type": .string("task"), "requestId": .string(id), "command": .object(command)]
+    guard let message = try? JSONValue.object(envelope).encoded() else {
+      onSettle?(.failure(AxtonError(.invalidArgument, message: "unencodable command")))
+      return false
+    }
+    return admit(id, message, Route(continuation: nil, onSettle: onSettle))
+  }
+
+  /// Register the route before admission; a refusal removes and settles it.
+  @discardableResult
+  private func admit(_ id: String, _ message: String, _ route: Route) -> Bool {
     routes[id] = route
     log?.submitted.append(id)
     if let refusal = carrier.submit(runtime, message),
       let route = routes.removeValue(forKey: id)
     {
-      route.continuation.resume(throwing: AxtonError(runtimeMessage: refusal, details: nil))
+      route.settle(.failure(AxtonError(runtimeMessage: refusal, details: nil)))
+      return false
+    }
+    return true
+  }
+
+  /// The awaiting task was cancelled: stop waiting. The route stays until
+  /// the runtime answers, so its accounting (`onSettle`) still runs; the
+  /// answer itself is dropped.
+  private func abandon(_ id: String) {
+    routes[id]?.continuation.take()?.resume(throwing: CancellationError())
+  }
+
+  // MARK: Transactions
+
+  /// Submit a `transaction` task. Its `callback` effect and its completion
+  /// are posted to `run`, which the caller drives (design §4.10, rule 3).
+  func startTransaction(_ run: TransactionRun) throws {
+    guard !detached else { throw AxtonError.closed }
+    lastRequest += 1
+    let id = String(lastRequest)
+    let message = try JSONValue.object([
+      "type": .string("task"), "requestId": .string(id),
+      "command": .object(["kind": .string("transaction")]),
+    ]).encoded()
+    let route = Route(continuation: nil, onSettle: { run.post(.completed($0)) }, run: run)
+    routes[id] = route
+    if let refusal = carrier.submit(runtime, message) {
+      routes.removeValue(forKey: id)
+      throw AxtonError(runtimeMessage: refusal, details: nil)
     }
   }
 
-  /// The awaiting task was cancelled: stop waiting; a later answer is dropped.
-  private func abandon(_ id: String) {
-    routes.removeValue(forKey: id)?.continuation.resume(throwing: CancellationError())
+  /// Take a dispatched `callback` effect for running its body: `false` when
+  /// the runtime cancelled it or ended first, and then the body never starts.
+  func claimCallback(_ effectId: String) -> Bool {
+    !detached && callbacks.remove(effectId) != nil
+  }
+
+  /// The body of `effectId` ended: `ok` commits, otherwise the runtime rolls
+  /// back and fails the `transaction` task with `error`.
+  func callbackResult(_ effectId: String, transactionId: String, ok: Bool, error: String?) {
+    var envelope: Record = [
+      "type": .string("callbackResult"), "effectId": .string(effectId),
+      "transactionId": .string(transactionId), "ok": .bool(ok),
+    ]
+    if let error { envelope["error"] = .string(error) }
+    submitQuietly(envelope)
+  }
+
+  // MARK: Observers
+
+  /// Register an observer: submit `command` (a `watch`, `watchSql` or
+  /// `unsentWatch`) and install `observation` while its completion is
+  /// dispatched, before the first snapshot of the same batch (rule 2). Nobody
+  /// awaits the task: the observation's sink learns how it went.
+  func observe<O: ObserverRoute>(_ command: Record, _ observation: O) {
+    send(command) { [weak self] result in
+      // `onSettle` runs inside dispatch, so this is the bridge's own executor.
+      guard case .success(let value) = result else {
+        if case .failure(let error) = result { observation.fail(error) }
+        return
+      }
+      guard let id = value["observerId"]?.stringValue else {
+        observation.fail(mismatch(value, "{observerId}"))
+        return
+      }
+      // A success is only dispatched while the bridge is alive.
+      self?.assumeIsolated { bridge in bridge.install(id, observation) }
+    }
+  }
+
+  private func install(_ id: String, _ observation: some ObserverRoute) {
+    if observation.registered(id) {
+      observers[id] = observation
+    } else {
+      // Its iterator went away while the runtime registered it.
+      send(["kind": .string("unwatch"), "observerId": .string(id)])
+    }
+  }
+
+  /// Stop delivering `observerId` and tell the runtime; a closed runtime
+  /// already stopped it.
+  func unwatch(_ observerId: String) {
+    guard observers.removeValue(forKey: observerId) != nil else { return }
+    send(["kind": .string("unwatch"), "observerId": .string(observerId)])
+  }
+
+  /// One `observerChanged`, applied synchronously: a terminal snapshot ends
+  /// its observer; a patch that does not apply asks once for a full one.
+  private func observerChanged(_ id: String, _ snapshot: Record) {
+    guard var observer = observers.removeValue(forKey: id) else { return }
+    if snapshot["closed"] == .bool(true) {
+      observer.end()
+      return
+    }
+    switch observer.receive(snapshot, report: { reports.yield($0) }) {
+    case .kept:
+      observers[id] = observer
+    case .resnapshot:
+      observers[id] = observer
+      send(["kind": .string("watchSnapshot"), "observerId": .string(id)]) { [weak self] result in
+        guard case .failure(let error) = result, let self else { return }
+        self.assumeIsolated { bridge in bridge.failObserver(id, error) }
+      }
+    case .failed:
+      send(["kind": .string("unwatch"), "observerId": .string(id)])
+    }
+  }
+
+  private func failObserver(_ id: String, _ error: any Error) {
+    guard let observer = observers.removeValue(forKey: id) else { return }
+    observer.fail(error)
+    send(["kind": .string("unwatch"), "observerId": .string(id)])
+  }
+
+  /// Forward a report to `onReport`, in order, outside the dispatch loop.
+  func report(_ report: ClientReport) {
+    reports.yield(report)
   }
 
   /// Answer one effect, unless it was cancelled or already answered.
@@ -259,7 +474,7 @@ actor Bridge {
 
   func register(_ call: CallCore) {
     if detached {
-      call.close()
+      call.end()
     } else {
       calls[call.id] = WeakCall(core: call)
     }
@@ -326,17 +541,29 @@ actor Bridge {
       if let id = event["effectId"]?.stringValue {
         effects.removeValue(forKey: id)?.cancel()
         held.remove(id)
+        callbacks.remove(id)
       }
     case "callCompleted":
       if let id = event["callId"]?.stringValue, let outcome = event["outcome"] {
         calls.removeValue(forKey: id)?.core?.complete(outcome)
       }
+    case "transactionCallState":
+      // Settles the provisional state whether or not anyone awaits the Call
+      // (rule 4); a rolled-back Call never completes, so it leaves the registry.
+      if let id = event["callId"]?.stringValue, let state = event["state"]?.stringValue {
+        let rolledBack = state == "rolledBack"
+        calls[id]?.core?.transition(rolledBack: rolledBack)
+        if rolledBack { calls.removeValue(forKey: id) }
+      }
+    case "observerChanged":
+      if let id = event["observerId"]?.stringValue, let snapshot = event["snapshot"]?.objectValue {
+        observerChanged(id, snapshot)
+      }
     case "report":
       if let diagnostic = event["diagnostic"]?.objectValue { report(diagnostic) }
     case "runtimeClosed": terminate()
     default:
-      // `trace` is not requested; `observerChanged` and
-      // `transactionCallState` have no registrations yet (later units).
+      // `trace` is not requested.
       break
     }
   }
@@ -347,18 +574,19 @@ actor Bridge {
     else { return }
     log?.completed.append(id)
     guard event["ok"] == .bool(true) else {
-      route.continuation.resume(
-        throwing: AxtonError(
-          runtimeMessage: event["error"]?.stringValue ?? "task failed",
-          details: event["details"]?.objectValue))
+      route.settle(
+        .failure(
+          AxtonError(
+            runtimeMessage: event["error"]?.stringValue ?? "task failed",
+            details: event["details"]?.objectValue)))
       return
     }
     let value = event["value"] ?? .null
     do {
       let attachment = try route.onValue?(self, value)
-      route.continuation.resume(returning: Answer(value: value, attachment: attachment))
+      route.settle(.success(Answer(value: value, attachment: attachment)))
     } catch {
-      route.continuation.resume(throwing: error)
+      route.settle(.failure(error))
     }
   }
 
@@ -367,8 +595,15 @@ actor Bridge {
     else { return }
     let kind = operation["kind"]?.stringValue ?? ""
     if kind == "callback" {
-      // Transactions are a later unit: nothing here submits one, so no
-      // callback can be ours.
+      // The body runs in the task that called `transaction`, after this
+      // batch; a later event may still cancel it before it starts.
+      if let request = operation["requestId"]?.stringValue, let run = routes[request]?.run,
+        let transactionId = operation["transactionId"]?.stringValue
+      {
+        callbacks.insert(id)
+        run.post(.callback(effectId: id, transactionId: transactionId))
+        return
+      }
       submitQuietly([
         "type": .string("callbackResult"), "effectId": .string(id),
         "transactionId": operation["transactionId"] ?? .string(""), "ok": .bool(false),
@@ -489,11 +724,17 @@ actor Bridge {
       uninstall(current.handle)
     }
     handlers.removeAll()
+    callbacks.removeAll()
     let pending = routes
     routes.removeAll()
-    for route in pending.values { route.continuation.resume(throwing: AxtonError.closed) }
-    for call in calls.values { call.core?.close() }
+    for route in pending.values { route.settle(.failure(AxtonError.closed)) }
+    for call in calls.values { call.core?.end() }
     calls.removeAll()
+    // Every observer's terminal snapshot came before `runtimeClosed`; one
+    // still here ends now. Nothing is delivered after this.
+    let ended = observers
+    observers.removeAll()
+    for observer in ended.values { observer.end() }
     reports.finish()
     box.takeUnretainedValue().continuation.finish()
     let waiters = closeWaiters
@@ -506,6 +747,8 @@ actor Bridge {
   func startLog() { log = ([], []) }
   var heldEffects: Int { held.count }
   var registeredCalls: Int { calls.count }
+  var registeredObservers: Int { observers.count }
+  var pendingRoutes: Int { routes.count }
   func takeLog() -> (submitted: [String], completed: [String]) {
     defer { log = nil }
     return log ?? ([], [])

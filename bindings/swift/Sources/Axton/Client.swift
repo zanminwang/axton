@@ -129,6 +129,7 @@ public final class Client: Sendable {
   /// Start syncing with `configuration`. Only one connection may be active.
   @discardableResult
   public func connect(_ configuration: ConnectionConfiguration) async throws -> Connection {
+    try admit()
     for name in configuration.headers.keys where ConnectionConfiguration.isReserved(name) {
       throw AxtonError(.invalidArgument, message: "reserved header \(name)")
     }
@@ -171,6 +172,8 @@ public final class Client: Sendable {
     store: Bool = true,
     decode: @escaping @Sendable (JSONValue) throws -> Output
   ) async throws -> Output {
+    // Inside this client's transaction body the request would wait behind it.
+    guard !bridge.insideOpenTransaction else { throw Self.transactionActiveCall }
     let answer: Answer
     do {
       answer = try await bridge.task(
@@ -197,6 +200,7 @@ public final class Client: Sendable {
       "identity": .object(identity),
     ]
     if !store { command["store"] = .bool(false) }
+    guard !bridge.insideOpenTransaction else { throw Self.transactionActiveCall }
     let answer: Answer
     do {
       answer = try await bridge.task(command, cancellable: true)
@@ -216,6 +220,10 @@ public final class Client: Sendable {
     }
   }
 
+  /// A Query or Fetch inside this client's transaction body: refused, not run.
+  private static let transactionActiveCall = CallError(
+    AxtonError.Code.transactionActive.rawValue, execution: .rejected)
+
   /// Codes of a direct call that failed after it may have been sent.
   private static let unknownExecution: Set<String> = [
     "action.unavailable", "action.execution_unknown", "action.observation_failed",
@@ -225,8 +233,11 @@ public final class Client: Sendable {
   /// direct-call codes becomes a `CallError` whose execution is unknown, with
   /// the transport failure as its cause; anything else stays an `AxtonError`.
   private static func directError(_ error: AxtonError) -> any Error {
-    guard unknownExecution.contains(error.code.rawValue) else { return error }
-    return CallError(error.code.rawValue, execution: .unknown, cause: transportFailure(error.details))
+    // Offline, the core fails the task with the bare code as its message
+    // (`action.unavailable`) and no `details`.
+    let code = unknownExecution.contains(error.code.rawValue) ? error.code.rawValue : error.message
+    guard unknownExecution.contains(code) else { return error }
+    return CallError(code, execution: .unknown, cause: transportFailure(error.details))
   }
 
   /// The cause the runtime gave a direct failure in its `details`.
@@ -289,12 +300,14 @@ public final class Client: Sendable {
 
   /// A local read: cancelling the caller stops the wait.
   func read(_ command: Record) async throws -> JSONValue {
-    try await bridge.task(command, cancellable: true).value
+    try admit()
+    return try await bridge.task(command, cancellable: true).value
   }
 
   /// A write: once submitted the caller gets its real outcome.
   func write(_ command: Record, onValue: OnValue? = nil) async throws -> Answer {
-    try await bridge.task(command, cancellable: false, onValue: onValue)
+    try admit()
+    return try await bridge.task(command, cancellable: false, onValue: onValue)
   }
 
   func records(_ value: JSONValue) throws -> [Record] {
@@ -379,7 +392,8 @@ public enum ClientReport: Sendable {
   case admissionRefused(status: Int, body: JSONValue, message: String)
   /// A queued Mutation no longer replays over newer server state. It stays queued.
   case diverged(DivergedRecord)
-  /// A watched row did not decode. The watch keeps its last good rows.
+  /// A watched row did not decode. The watch keeps its last good rows and
+  /// delivers again after the first change that leaves every row decodable.
   case invalidRow(model: String, row: Record, error: any Error)
   /// A lane failure or protocol violation. The runtime retries with backoff.
   case failure(message: String)

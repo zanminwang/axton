@@ -3,15 +3,29 @@
 
 #include <stdint.h>
 
-// The Rust-owned client runtime (#134). Strings returned here, including an
-// `error_out` message, are freed with axton_mobile_free. `wake` runs on a
-// runtime thread with `context`; keep `context` alive until
-// axton_mobile_runtime_detach has returned.
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// The Rust-owned client runtime (#134). Every exported symbol of
+// libaxton_mobile.a is declared here; scripts/build-swift-xcframework.sh
+// fails when the two differ. Strings returned here, including an `error_out`
+// message, are freed with axton_mobile_free. `wake` runs on a runtime thread
+// with `context`; keep `context` alive until axton_mobile_runtime_detach has
+// returned.
 typedef void (*axton_wake)(uint64_t runtime, void *context);
+
+// Fixes the application's durable data directory once, before any open.
+// Returns 0, or 1 with `*error_out` set.
+int32_t axton_mobile_runtime_configure_application_data(const char *path, char **error_out);
 uint64_t axton_mobile_runtime_open(const char *request_json, axton_wake wake, void *context, char **error_out);
 int32_t axton_mobile_runtime_submit(uint64_t runtime, const char *message_json, char **error_out);
 char *axton_mobile_runtime_drain(uint64_t runtime);
 void axton_mobile_runtime_detach(uint64_t runtime);
 void axton_mobile_free(char *output);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

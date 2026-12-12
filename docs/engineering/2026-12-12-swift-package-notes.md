@@ -36,7 +36,7 @@ No source was changed and no symbol was renamed, so the Rust tests and the other
 ### Follow-ups
 
 - The React Native pod still vendors the raw library ([build-ios.sh](../../packages/frontend/client-react-native/native-module/scripts/build-ios.sh)), so a React Native application that also uses a SQLite module has the clash in the first row. It should use the packaged slice.
-- The same script does not set `IPHONEOS_DEPLOYMENT_TARGET`. The bundled SQLite object is then built for the installed SDK's version (`minos 27.2` here) instead of the pod's iOS 15.1. The new script sets iOS 15.0 and macOS 12.0.
+- The same script does not set `IPHONEOS_DEPLOYMENT_TARGET`. The bundled SQLite object is then built for the installed SDK's version (`minos 27.2` here) instead of the pod's iOS 15.1. The new script sets iOS 15.0 and macOS 12.0 (raised to iOS 18.0 and macOS 15.0 with the package minimums in AXTON-29).
 
 ## 2. Size
 

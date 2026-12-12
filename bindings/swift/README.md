@@ -1,11 +1,16 @@
-# AXTON for Swift: the C interface as a Swift package
+# AXTON for Swift
 
-`AxtonMobile` is a Swift package that links the Rust client runtime and re-exports the C functions of [bindings/mobile](../mobile/include/axton_mobile.h). It contains no client logic. The carrier contract is described in [Frontend Bindings](../../docs/engineering/architecture/frontend-sdk/bindings.md).
+One Swift package, `AxtonMobile`, with two modules:
 
 | Target | Kind | Content |
 | --- | --- | --- |
-| `AxtonMobileFFI` | Binary target | `AxtonMobileFFI.xcframework`: static libraries for macOS arm64, the iOS simulator (arm64) and iOS devices, with the C header and a module map |
-| `AxtonMobile` | Swift module | `@_exported import AxtonMobileFFI`, plus the system libraries the Rust library needs |
+| `Axton` | Swift module, product `Axton` | The client an application imports: open, close and reset a Store, local reads, Mutations and their `Call`s, Queries, Fetches, the connection's HTTP and timer effects, prerequisite handlers. The interface is the [Swift client interface design](../../docs/superpowers/specs/2026-12-12-swift-client-interface-design.md); watches, `LiveQuery`, transactions, the WebSocket and credential refresh are not built yet |
+| `AxtonMobile` | Swift module, product `AxtonMobile` | `@_exported import AxtonMobileFFI`, plus the system libraries the Rust library needs. No client logic |
+| `AxtonMobileFFI` | Binary target | `AxtonMobileFFI.xcframework`: the Rust client runtime ([bindings/mobile](../mobile/include/axton_mobile.h)) as static libraries for macOS arm64, the iOS simulator (arm64) and iOS devices, with the C header and a module map |
+
+The carrier contract is described in [Frontend Bindings](../../docs/engineering/architecture/frontend-sdk/bindings.md). The Rust core does no networking: `Axton` executes the effects it asks for (HTTP, timers, prerequisite handlers) and answers them.
+
+Swift tools 6.0 (Swift 6 language mode), iOS 18 and macOS 15. No third-party dependencies.
 
 ## Build
 
@@ -22,11 +27,17 @@ The script needs Xcode and the Rust toolchain. It fails if the functions exporte
 
 ```sh
 cd bindings/swift && swift test
+swift test --sanitize=thread   # the Swift side under Thread Sanitizer
 ```
 
-The test opens a Store through the C functions on macOS, runs a `status` task, drains the events, closes and detaches. It fails after 20 seconds if an awaited event does not arrive.
+The tests run on macOS against the real Rust core through the XCFramework, not a fake:
 
-It counts each non-null string where a C call returns it and each string where it is freed, and compares the two counts. This detects a returned string that the test received and did not free. It cannot detect a leak inside the library or a call site that does not count its string, and there is no allocator hook, so a double free shows only as a crash, if at all.
+| Target | What it covers |
+| --- | --- |
+| `AxtonMobileTests` | The C functions alone: open, a `status` task, close and detach; every returned string is freed. Fails after 20 seconds if an awaited event does not arrive |
+| `AxtonTests` | `JSONValue` and the value conversions; the `Axton` client: open, write, read back, close and reopen; the Store lock released before `close()` returns; release without `close()` in a loop (no deadlock, bridge and wake context freed); a drain storm from many concurrent callers dispatched in admission order; cancellation; `resetStore`; Calls settled by `callCompleted`; prerequisite handlers; the HTTP and timer effects against a local stub backend (`StubServer`, Network.framework) |
+
+`swift test` runs every test target in one process, and the Store lock directory is fixed once per process, so both targets configure the same one (`$TMPDIR/axton-swift-tests-<pid>/application`).
 
 ## Use from an application
 
@@ -35,12 +46,12 @@ Add the package by local path after building the XCFramework:
 ```swift
 .package(path: "../axton/bindings/swift")
 // target dependency
-.product(name: "AxtonMobile", package: "swift")
+.product(name: "Axton", package: "swift")
 ```
 
-In Xcode, use File > Add Package Dependencies > Add Local and select this directory. The minimum deployment targets are iOS 15 and macOS 12.
+In Xcode, use File > Add Package Dependencies > Add Local and select this directory. The minimum deployment targets are iOS 18 and macOS 15.
 
-Every string returned by `axton_mobile_runtime_drain` or through `error_out` must be freed once with `axton_mobile_free`.
+Code that uses the C functions directly depends on `AxtonMobile` instead. Every string returned by `axton_mobile_runtime_drain` or through `error_out` must be freed once with `axton_mobile_free`.
 
 ## Troubleshooting
 
@@ -48,3 +59,4 @@ Every string returned by `axton_mobile_runtime_drain` or through `error_out` mus
 | --- | --- |
 | The build fails at link with `Undefined symbols for architecture x86_64: "_axton_mobile_free"`, after a warning `ignoring file '…libaxton_mobile.a(axton_mobile.o)': found architecture 'arm64', required architecture 'x86_64'` | The package is arm64 only; `x86_64` slices are not built. On an Intel Mac it cannot be used. For the iOS simulator on Apple silicon, build arm64 only: set `EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64` in the app target's build settings, or choose a specific simulator instead of "Any iOS Simulator Device" |
 | SwiftPM reports that the `AxtonMobileFFI` binary artifact does not exist | Run `scripts/build-swift-xcframework.sh` first; the XCFramework is not committed |
+| `Client.open` throws `store_in_use` right after a client was released without `close()` | Releasing the last reference detaches the runtime, which then closes and releases the file shortly after. `close()` waits for that; release does not. Call `close()` |

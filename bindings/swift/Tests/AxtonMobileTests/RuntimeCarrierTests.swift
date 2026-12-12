@@ -75,10 +75,13 @@ final class RuntimeCarrierTests: XCTestCase {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: directory) }
 
+    // The directory is fixed once per process, and `swift test` runs every
+    // test target in one process: the `Axton` tests use the same path.
+    let application = FileManager.default.temporaryDirectory
+      .appendingPathComponent("axton-swift-tests-\(getpid())/application")
     var configureError: UnsafeMutablePointer<CChar>?
     XCTAssertEqual(
-      axton_mobile_runtime_configure_application_data(
-        directory.appendingPathComponent("application").path, &configureError), 0)
+      axton_mobile_runtime_configure_application_data(application.path, &configureError), 0)
     XCTAssertNil(consume(received(configureError)))
 
     // bindings/swift/Tests/AxtonMobileTests -> repository root.

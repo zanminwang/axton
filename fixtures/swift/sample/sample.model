@@ -1,0 +1,20 @@
+// The schema of the sample in section 5.4 of the Swift client interface spec.
+enum ItemKind { photo text voice }
+model Item {
+ id UUID @default(uuid())
+ day String
+ kind ItemKind
+ text String?
+ createdAt DateTime @default(now())
+ attachments Attachment[] 
+ @@id(id)
+}
+model Attachment {
+ id UUID
+ itemId UUID
+ item Item @reference(via: [itemId], onTargetDelete: delete)
+ @@id(id)
+}
+mutation AddItem(item Item.create) { item Item }
+mutation EditItem(item Item.update<text>)
+query FindItems(day String) { items Item[] }

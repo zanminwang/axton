@@ -16,6 +16,7 @@ Input is `Validated` from [Validate](validate.md). [Descriptor generation](../..
 | `client.ts` | Bound `GeneratedClient` over the selected runtime | [Typed client](../frontend-sdk/api.md) |
 | `backend.ts` | Versioned Mutation/Query/Loader handlers, typed tracking/publication contexts and `createBackend` | [Typed server](../backend-sdk/api.md) |
 | `generated.dart` | Dart Model types, codecs and bound client/transaction facades | [Typed client](../frontend-sdk/api.md) |
+| `generated.swift` | Swift Model types, filters, orders, update and create operands, relation accessors, Mutation/Query bindings and `GeneratedClient`; written only with `--target swift` | [Swift client interface](../../../superpowers/specs/2026-12-12-swift-client-interface-design.md#5-generated-code-and-the-runtime) |
 | `history/models.json` | Retained Model read contracts beside the input schema | [Validate](validate.md) |
 | `history/actions.json` | Retained named Mutation/Query contracts, when operation history exists | [Validate](validate.md) |
 | `history/mutations.json` | Retained compatibility slot-Mutation contracts | [Validate](validate.md) |
@@ -24,7 +25,7 @@ Load declarations and Load history CLI options are rejected in 0.4. Generated cl
 
 ## 5. Building Block View
 
-[generate.rs](../../../../crates/compiler/src/generate.rs) owns descriptors; [emit.rs](../../../../crates/compiler/src/emit.rs) renders Model/operation types and facades. [current_operations.rs](../../../../crates/compiler/src/current_operations.rs) selects each name's latest retained version once per emitted surface. [emit_transactions.rs](../../../../crates/compiler/src/emit_transactions.rs) uses that selection for typed transaction scopes. [emit_stream.rs](../../../../crates/compiler/src/emit_stream.rs) renders backend tracking/publication types; retained internal type names such as `LoadStream` do not expose Load jobs.
+[generate.rs](../../../../crates/compiler/src/generate.rs) owns descriptors; [emit.rs](../../../../crates/compiler/src/emit.rs) renders Model/operation types and facades. [current_operations.rs](../../../../crates/compiler/src/current_operations.rs) selects each name's latest retained version once per emitted surface. [emit_swift.rs](../../../../crates/compiler/src/emit_swift.rs) renders the Swift client with its own helpers: it writes qualified names, optionals and `FieldValue`, and calls only the runtime symbols the interface document lists. [target.rs](../../../../crates/compiler/src/target.rs) names the output languages; the CLI writes the files of the targets selected with `--target`, TypeScript and Dart when none is. [emit_transactions.rs](../../../../crates/compiler/src/emit_transactions.rs) uses that selection for typed transaction scopes. [emit_stream.rs](../../../../crates/compiler/src/emit_stream.rs) renders backend tracking/publication types; retained internal type names such as `LoadStream` do not expose Load jobs.
 
 The [CLI](../../../../crates/compiler/src/main.rs) concatenates input `.model` files, reconciles histories, checks the schema fence and stages each output before renaming it into place. Current-kind selection does not discard history: backend handlers retain each version under its own kind, and retained wire contracts remain in descriptors.
 

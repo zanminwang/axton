@@ -1,4 +1,5 @@
 use crate::current_operations::CurrentOperations;
+use crate::target::Target;
 use serde_json::Value;
 use std::fmt::Write;
 pub(crate) fn arr<'a>(v: &'a Value, k: &str) -> &'a Vec<Value> {
@@ -9,7 +10,11 @@ pub(crate) fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 /// Deprecation notices are generated-code hints only ([#91](https://github.com/zanminwang/axton/issues/91)):
 /// `Some(reason)` when the field, enum value or slot carries `@deprecated`.
-fn deprecation<'a>(v: &'a Value, kind: &str, keys: &[(&str, &str)]) -> Option<&'a Value> {
+pub(crate) fn deprecation<'a>(
+    v: &'a Value,
+    kind: &str,
+    keys: &[(&str, &str)],
+) -> Option<&'a Value> {
     v["deprecations"]
         .as_array()?
         .iter()
@@ -41,9 +46,10 @@ pub(crate) fn lower(s: &str) -> String {
     let mut c = s.chars();
     format!("{}{}", c.next().unwrap().to_lowercase(), c.as_str())
 }
-fn ty(t: &Value, dart: bool) -> String {
+fn ty(t: &Value, target: Target) -> String {
+    let dart = target == Target::Dart;
     if t["kind"] == "list" {
-        let e = ty(&t["element"], dart);
+        let e = ty(&t["element"], target);
         return if dart {
             format!("List<{e}>")
         } else {
@@ -96,10 +102,11 @@ fn ty(t: &Value, dart: bool) -> String {
 fn defaulted(f: &Value) -> bool {
     f.get("createDefault").is_some_and(|d| !d.is_null())
 }
-fn ft(f: &Value, dart: bool) -> String {
+fn ft(f: &Value, target: Target) -> String {
+    let dart = target == Target::Dart;
     format!(
         "{}{}",
-        ty(&f["type"], dart),
+        ty(&f["type"], target),
         if f["nullable"] == true {
             if dart { "?" } else { " | null" }
         } else {
@@ -107,9 +114,10 @@ fn ft(f: &Value, dart: bool) -> String {
         }
     )
 }
-fn decode(t: &Value, x: &str, dart: bool) -> String {
+fn decode(t: &Value, x: &str, target: Target) -> String {
+    let dart = target == Target::Dart;
     if t["kind"] == "list" {
-        let e = decode(&t["element"], "e", dart);
+        let e = decode(&t["element"], "e", target);
         return if dart {
             format!("({x} as List).map((e) => {e}).toList()")
         } else {
@@ -134,13 +142,14 @@ fn decode(t: &Value, x: &str, dart: bool) -> String {
     if dart && t["name"] == "float" {
         format!("({x} as num).toDouble()")
     } else {
-        format!("{x} as {}", ty(t, dart))
+        format!("{x} as {}", ty(t, target))
     }
 }
 /// Copy decoded mutable values without parsing unchanged wire rows again.
-fn copy_watch_value(t: &Value, x: &str, dart: bool) -> String {
+fn copy_watch_value(t: &Value, x: &str, target: Target) -> String {
+    let dart = target == Target::Dart;
     if t["kind"] == "list" {
-        let element = copy_watch_value(&t["element"], "e", dart);
+        let element = copy_watch_value(&t["element"], "e", target);
         return if dart {
             format!("{x}.map((e) => {element}).toList()")
         } else {
@@ -153,7 +162,8 @@ fn copy_watch_value(t: &Value, x: &str, dart: bool) -> String {
     x.into()
 }
 
-fn watch_copier(model: &Value, o: &mut String, dart: bool) {
+fn watch_copier(model: &Value, o: &mut String, target: Target) {
+    let dart = target == Target::Dart;
     let n = s(model, "name");
     let fields = arr(model, "fields");
     if dart && !fields.iter().any(|f| f["type"]["kind"] == "list") {
@@ -168,7 +178,7 @@ fn watch_copier(model: &Value, o: &mut String, dart: bool) {
     for f in fields {
         let k = s(f, "name");
         let value = format!("value.{k}");
-        let copied = copy_watch_value(&f["type"], &value, dart);
+        let copied = copy_watch_value(&f["type"], &value, target);
         let copied = if copied != value && f["nullable"] == true {
             format!("{value} == null ? null : {copied}")
         } else {
@@ -178,9 +188,10 @@ fn watch_copier(model: &Value, o: &mut String, dart: bool) {
     }
     o.push_str(if dart { ");\n" } else { "}; }\n" });
 }
-pub(crate) fn encoded(t: &Value, x: &str, dart: bool) -> String {
+pub(crate) fn encoded(t: &Value, x: &str, target: Target) -> String {
+    let dart = target == Target::Dart;
     if t["kind"] == "list" {
-        let e = encoded(&t["element"], "e", dart);
+        let e = encoded(&t["element"], "e", target);
         return if dart {
             format!("{x}.map((e) => {e}).toList()")
         } else {
@@ -200,7 +211,8 @@ pub(crate) fn encoded(t: &Value, x: &str, dart: bool) -> String {
         x.into()
     }
 }
-fn enc(f: &Value, x: &str, dart: bool) -> String {
+fn enc(f: &Value, x: &str, target: Target) -> String {
+    let dart = target == Target::Dart;
     let e = encoded(
         &f["type"],
         &if dart && f["nullable"] == true {
@@ -208,7 +220,7 @@ fn enc(f: &Value, x: &str, dart: bool) -> String {
         } else {
             x.into()
         },
-        dart,
+        target,
     );
     if f["nullable"] == true {
         format!("{x} == null ? null : {e}")
@@ -263,7 +275,7 @@ pub fn typescript(v: &Value) -> String {
                     "field",
                     &[("model", n), ("field", s(f, "name"))],
                 )));
-                writeln!(o, " {}: {};", s(f, "name"), ft(f, false)).unwrap();
+                writeln!(o, " {}: {};", s(f, "name"), ft(f, Target::TypeScript)).unwrap();
             }
             o.push_str("}\n");
         }
@@ -299,7 +311,7 @@ pub fn typescript(v: &Value) -> String {
                     " {}{}: {};",
                     s(f, "name"),
                     if partial { "?" } else { "" },
-                    ft(f, false)
+                    ft(f, Target::TypeScript)
                 )
                 .unwrap();
             }
@@ -319,7 +331,7 @@ pub fn typescript(v: &Value) -> String {
                 " {}{}: {};",
                 s(f, "name"),
                 if defaulted(f) { "?" } else { "" },
-                ft(f, false)
+                ft(f, Target::TypeScript)
             )
             .unwrap();
         }
@@ -332,7 +344,7 @@ pub fn typescript(v: &Value) -> String {
         for f in arr(m, "fields") {
             let k = s(f, "name");
             let x = format!("row.{k}");
-            let dec = decode(&f["type"], &x, false);
+            let dec = decode(&f["type"], &x, Target::TypeScript);
             writeln!(
                 o,
                 " {k}: {},",
@@ -356,7 +368,7 @@ pub fn typescript(v: &Value) -> String {
             }
             let k = s(f, "name");
             let x = format!("row.{k}");
-            writeln!(o, " {k}: {},", decode(&f["type"], &x, false)).unwrap();
+            writeln!(o, " {k}: {},", decode(&f["type"], &x, Target::TypeScript)).unwrap();
         }
         o.push_str("}; }\n");
         for (suffix, partial) in [
@@ -377,7 +389,7 @@ pub fn typescript(v: &Value) -> String {
                     continue;
                 }
                 let k = s(f, "name");
-                let ex = enc(f, &format!("value.{k}"), false);
+                let ex = enc(f, &format!("value.{k}"), Target::TypeScript);
                 if partial {
                     writeln!(o, " ...(value.{k} !== undefined ? {{ {k}: {ex} }} : {{}}),").unwrap()
                 } else {
@@ -396,7 +408,7 @@ pub fn typescript(v: &Value) -> String {
         .unwrap();
         for f in arr(m, "fields") {
             let k = s(f, "name");
-            let ex = enc(f, &format!("value.{k}"), false);
+            let ex = enc(f, &format!("value.{k}"), Target::TypeScript);
             if defaulted(f) {
                 writeln!(o, " ...(value.{k} !== undefined ? {{ {k}: {ex} }} : {{}}),").unwrap()
             } else {
@@ -477,7 +489,7 @@ fn action_cardinality(base: &str, cardinality: &str) -> String {
 /// omit defaulted fields; `handler` types are the complete values handlers receive.
 pub(crate) fn action_input_type(input: &Value, handler: bool) -> String {
     if input["kind"] == "value" {
-        let mut base = ty(&input["type"], false);
+        let mut base = ty(&input["type"], Target::TypeScript);
         if input["list"] == true {
             base.push_str("[]");
         }
@@ -514,7 +526,7 @@ pub(crate) fn action_input_type(input: &Value, handler: bool) -> String {
 }
 fn action_output_type(output: &Value, handler: bool) -> String {
     let base = match s(output, "kind") {
-        "value" => ty(&output["type"], false),
+        "value" => ty(&output["type"], Target::TypeScript),
         "deleteIdentity" => format!("{}Identity", s(output, "model")),
         "model" if handler => format!("{}Identity", s(output, "model")),
         "model" => s(output, "model").to_string(),
@@ -546,7 +558,7 @@ fn snapshot_type(ty_value: &Value, enums: &Value) -> String {
             .collect::<Vec<_>>()
             .join(" | ");
     }
-    ty(ty_value, false)
+    ty(ty_value, Target::TypeScript)
 }
 fn snapshot_field_type(field: &Value, enums: &Value) -> String {
     let base = snapshot_type(&field["type"], enums);
@@ -738,7 +750,7 @@ pub(crate) fn ts_action_encode_input(input: &Value, x: &str) -> String {
         } else {
             input["type"].clone()
         };
-        let expr = encoded(&ty, x, false);
+        let expr = encoded(&ty, x, Target::TypeScript);
         return if input["nullable"] == true {
             format!("{x} === null ? null : {expr}")
         } else {
@@ -778,7 +790,7 @@ fn ts_action_decode_output(output: &Value, x: &str) -> String {
 }
 fn ts_action_decode_one(output: &Value, x: &str) -> String {
     match s(output, "kind") {
-        "value" => decode(&output["type"], x, false),
+        "value" => decode(&output["type"], x, Target::TypeScript),
         "model" => format!(
             "decode{}({x} as Record<string,unknown>)",
             s(output, "model")
@@ -1084,7 +1096,7 @@ pub fn backend_typescript(v: &Value, runtime: &str) -> String {
                     if f["nullable"] == true { " | null" } else { "" }
                 )
             } else {
-                ft(f, false)
+                ft(f, Target::TypeScript)
             };
             writeln!(o, " {}: {field_type};", s(f, "name")).unwrap();
         }
@@ -1165,7 +1177,7 @@ fn ts_declarations(models: &[Value], o: &mut String) {
     o.push_str("export interface TransactionCall<Tx> {\n tx: Tx;\n streams(names: readonly string[]): Stream;\n invalidate: RecordDeclaration;\n}\n");
 }
 fn dart_action_type(ty_value: &Value) -> String {
-    ty(ty_value, true)
+    ty(ty_value, Target::Dart)
 }
 fn dart_snapshot_type(ty_value: &Value, prefix: &str, enums: &Value) -> String {
     if ty_value["kind"] == "list" {
@@ -1359,7 +1371,7 @@ fn dart_actions(v: &Value, current: &CurrentOperations<'_>, o: &mut String) {
         let fields = arr(model, "fields")
             .iter()
             .filter(|field| arr(model, "identity").contains(&field["name"]))
-            .map(|field| (s(field, "name").to_string(), ft(field, true), true))
+            .map(|field| (s(field, "name").to_string(), ft(field, Target::Dart), true))
             .collect::<Vec<_>>();
         dart_data_class(o, &format!("{name}V{version}Identity"), &fields);
     }
@@ -1602,7 +1614,7 @@ fn dart_actions(v: &Value, current: &CurrentOperations<'_>, o: &mut String) {
 fn dart_action_decode_field(field: &Value, value: &str) -> String {
     let one = |x: &str| -> String {
         match s(field, "kind") {
-            "value" => decode(&field["type"], x, true),
+            "value" => decode(&field["type"], x, Target::Dart),
             "model" => format!(
                 "{}.fromRecord(({x} as Map).cast<String,dynamic>())",
                 s(field, "model")
@@ -1767,7 +1779,7 @@ pub fn dart(v: &Value) -> String {
                     deprecation(v, "field", &[("model", n), ("field", s(f, "name"))]),
                     "\n",
                 ));
-                writeln!(o, " {} get {};", ft(f, true), s(f, "name")).unwrap();
+                writeln!(o, " {} get {};", ft(f, Target::Dart), s(f, "name")).unwrap();
             }
             o.push_str("}\n");
         }
@@ -1801,7 +1813,7 @@ pub fn dart(v: &Value) -> String {
                     o.push(' ');
                     o.push_str(&dart_deprecated(Some(reason), "\n"));
                 }
-                writeln!(o, " final {} {};", ft(f, true), s(f, "name")).unwrap();
+                writeln!(o, " final {} {};", ft(f, Target::Dart), s(f, "name")).unwrap();
             }
             writeln!(
                 o,
@@ -1823,7 +1835,7 @@ pub fn dart(v: &Value) -> String {
             writeln!(o, " Map<String,dynamic> toRecord() => {{").unwrap();
             for f in &fields {
                 let k = s(f, "name");
-                writeln!(o, " '{k}': {},", enc(f, k, true)).unwrap();
+                writeln!(o, " '{k}': {},", enc(f, k, Target::Dart)).unwrap();
             }
             o.push_str(" };\n");
             writeln!(
@@ -1834,7 +1846,7 @@ pub fn dart(v: &Value) -> String {
             for f in &fields {
                 let k = s(f, "name");
                 let x = format!("row['{k}']");
-                let d = decode(&f["type"], &x, true);
+                let d = decode(&f["type"], &x, Target::Dart);
                 writeln!(
                     o,
                     " {k}: {},",
@@ -1913,7 +1925,7 @@ fn upper(name: &str) -> String {
 fn ts_models(v: &Value, o: &mut String) {
     for model in arr(&v["schema"], "models") {
         let n = s(model, "name");
-        watch_copier(model, o, false);
+        watch_copier(model, o, Target::TypeScript);
         let scalar = arr(model, "fields")
             .iter()
             .filter(|f| f["type"]["kind"] == "scalar")
@@ -1976,7 +1988,13 @@ fn dart_query_types(v: &Value, o: &mut String) {
                 o.push(' ');
                 o.push_str(&dart_deprecated(Some(reason), "\n"));
             }
-            writeln!(o, " final Present<{}>? {};", ft(f, true), s(f, "name")).unwrap();
+            writeln!(
+                o,
+                " final Present<{}>? {};",
+                ft(f, Target::Dart),
+                s(f, "name")
+            )
+            .unwrap();
         }
         writeln!(
             o,
@@ -1993,7 +2011,7 @@ fn dart_query_types(v: &Value, o: &mut String) {
             writeln!(
                 o,
                 " if({name}!=null)'{name}':{},",
-                enc(f, &format!("{name}!.value"), true)
+                enc(f, &format!("{name}!.value"), Target::Dart)
             )
             .unwrap();
         }
@@ -2010,7 +2028,7 @@ fn dart_query_types(v: &Value, o: &mut String) {
 fn dart_models(v: &Value, o: &mut String) {
     for model in arr(&v["schema"], "models") {
         let n = s(model, "name");
-        watch_copier(model, o, true);
+        watch_copier(model, o, Target::Dart);
         writeln!(
             o,
             "class {n}Model {{ final ReadPort port; {n}Model(this.port);"
@@ -2072,9 +2090,9 @@ fn dart_create_class(v: &Value, m: &Value, o: &mut String) {
             o.push_str(&dart_deprecated(Some(reason), "\n"));
         }
         let ty = match (defaulted(f), f["nullable"] == true) {
-            (true, true) => format!("Present<{}>?", ft(f, true)),
-            (true, false) => format!("{}?", ft(f, true)),
-            (false, _) => ft(f, true),
+            (true, true) => format!("Present<{}>?", ft(f, Target::Dart)),
+            (true, false) => format!("{}?", ft(f, Target::Dart)),
+            (false, _) => ft(f, Target::Dart),
         };
         writeln!(o, " final {ty} {};", s(f, "name")).unwrap();
     }
@@ -2098,13 +2116,13 @@ fn dart_create_class(v: &Value, m: &Value, o: &mut String) {
         let line = match (defaulted(f), f["nullable"] == true) {
             (true, true) => format!(
                 " if ({k} != null) '{k}': {},",
-                enc(f, &format!("{k}!.value"), true)
+                enc(f, &format!("{k}!.value"), Target::Dart)
             ),
             (true, false) => format!(
                 " if ({k} != null) '{k}': {},",
-                encoded(&f["type"], &format!("{k}!"), true)
+                encoded(&f["type"], &format!("{k}!"), Target::Dart)
             ),
-            (false, _) => format!(" '{k}': {},", enc(f, k, true)),
+            (false, _) => format!(" '{k}': {},", enc(f, k, Target::Dart)),
         };
         writeln!(o, "{line}").unwrap();
     }

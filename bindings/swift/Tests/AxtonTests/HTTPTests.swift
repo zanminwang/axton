@@ -356,6 +356,7 @@ import Testing
     let directory = try TemporaryDirectory()
     defer { directory.remove() }
     let rounds = 500
+    let tokenCalls = Mutex(0)
     let lateRequests = Mutex(0)
     var released: [WeakReference<Bridge>] = []
     for round in 0..<rounds {
@@ -365,6 +366,7 @@ import Testing
         // Ignores cancellation, as a token provider may: the bridge's
         // `deinit` cancels the effect task, and the request still starts.
         configuration.token = {
+          tokenCalls.withLock { $0 += 1 }
           while true {
             if let bridge = gone.withLock({ $0 }), bridge.value == nil { break }
             await Task.detached { try? await Task.sleep(for: .milliseconds(1)) }.value
@@ -391,6 +393,12 @@ import Testing
       if round % 2 == 0 {
         try await eventually(10, "handshake \(round) at the backend") {
           server.requests.count > round / 2
+        }
+      } else {
+        // The handshake's effect task is in its token call: its request
+        // starts only after the release below.
+        try await eventually(10, "handshake \(round) asking for its token") {
+          tokenCalls.withLock { $0 } > round / 2
         }
       }
       client = nil

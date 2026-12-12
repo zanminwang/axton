@@ -18,6 +18,10 @@ enum Flight {
     Retry,
     Refresh,
 }
+/// A socket that stayed open this long proved the connection healthy. Long
+/// enough that a server which accepts and immediately drops (auth or load
+/// failure) keeps backing off; short against real idle timeouts (minutes).
+const HEALTHY_SOCKET_MS: u64 = 5_000;
 pub struct Control {
     context: wire::RequestContext,
     status: StoreStatus,
@@ -39,6 +43,7 @@ pub struct Control {
     wake_after_needs: bool,
     waiting_push: Option<wire::MutationRequest>,
     failures: u32,
+    socket_opened_at: Option<u64>,
     epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     refresh_auth: bool,
     refreshing: bool,
@@ -70,6 +75,7 @@ impl Control {
             wake_after_needs: false,
             waiting_push: None,
             failures: 0,
+            socket_opened_at: None,
             epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             refresh_auth: false,
             refreshing: false,
@@ -104,6 +110,7 @@ impl Control {
         Ok(())
     }
     fn handshake(&mut self) -> Result<()> {
+        self.socket_opened_at = None;
         self.retire_bootstrap_prefetch();
         self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.applying = false;
@@ -143,6 +150,7 @@ impl Control {
         self.applying_plan = None;
         self.connected = false;
         self.live = false;
+        self.socket_opened_at = None;
         self.network_state = None;
         for id in self.flights.keys() {
             self.events.push(Event::CancelEffect {
@@ -265,11 +273,19 @@ impl Control {
             match serde_json::from_value::<SocketEvent>(outcome.value.unwrap_or_default())? {
                 SocketEvent::Opened => {
                     self.live = true;
+                    self.socket_opened_at = Some(now);
                     self.schedule(now)?;
                 }
                 SocketEvent::Closed | SocketEvent::Overflow => {
                     self.flights.remove(id);
                     self.live = false;
+                    if self
+                        .socket_opened_at
+                        .take()
+                        .is_some_and(|at| now.saturating_sub(at) >= HEALTHY_SOCKET_MS)
+                    {
+                        self.failures = 0;
+                    }
                     // Missing socket fragments cannot be fetched from a server
                     // cache. Retire incomplete ordinary responses immediately;
                     // repair reconstructs current state from committed B/C.
@@ -289,6 +305,7 @@ impl Control {
                             store_id: self.context.store_id.clone(),
                             stream: self.context.stream.clone(),
                         })?;
+                        self.failures = 0;
                         self.delivery_head = self.delivery_head.max(ack.head);
                         // The socket handshake reports the generation too; one
                         // Store path adopts it like the HTTP handshake's.
@@ -303,6 +320,7 @@ impl Control {
                         return Err(invalid("invalid socket delivery purpose"));
                     }
                     response.header.context.admit_store(&self.context)?;
+                    self.failures = 0;
                     if response.header.context.materialization != self.context.materialization {
                         wire::Validate::validate(&response.header)?;
                         self.delivery_head = self.delivery_head.max(response.header.observed_head);

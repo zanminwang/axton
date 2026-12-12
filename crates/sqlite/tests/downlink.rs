@@ -2579,3 +2579,134 @@ fn retry_backoff_grows_when_the_handshake_succeeds_but_the_pull_keeps_failing() 
     control.network_error("later failure".into());
     assert_eq!(timer_millis(&mut control).1, 500);
 }
+
+fn socket_effect(control: &mut axton_client::sync::Control) -> String {
+    use axton_client::runtime::{Event, Operation};
+    control
+        .events()
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Effect {
+                effect_id,
+                operation: Operation::Socket { .. },
+            } => Some(effect_id),
+            _ => None,
+        })
+        .expect("a handshake must open the socket")
+}
+fn socket_event(
+    control: &mut axton_client::sync::Control,
+    socket: &str,
+    value: serde_json::Value,
+    now: u64,
+) {
+    control
+        .receive(
+            socket,
+            axton_client::runtime::EffectOutcome {
+                ok: true,
+                value: Some(value),
+                error: None,
+            },
+            now,
+        )
+        .unwrap();
+}
+/// Runs one reconnect cycle of a caught-up client: handshake, socket opens,
+/// `message` (optional) arrives, the server closes it after `open_ms`. Returns
+/// the retry delay and leaves the next handshake pending.
+struct Cycles {
+    control: axton_client::sync::Control,
+    context: wire::RequestContext,
+    handshake: String,
+    clock: u64,
+}
+impl Cycles {
+    fn new(c: &mut Client<SqliteStore>) -> Self {
+        c.initialize_stream(0, "1").unwrap();
+        let status = c.store_status().unwrap();
+        let mut control = axton_client::sync::Control::new(status.clone());
+        control.connect().unwrap();
+        let handshake = handshake_effect(&mut control).unwrap();
+        Self {
+            control,
+            context: status.context,
+            handshake,
+            clock: 1,
+        }
+    }
+    fn cycle(&mut self, open_ms: u64, message: bool) -> u64 {
+        answer_handshake(&mut self.control, &self.handshake, &self.context, 0, "1");
+        let socket = socket_effect(&mut self.control);
+        self.control.jobs();
+        socket_event(
+            &mut self.control,
+            &socket,
+            serde_json::json!({"event":"opened"}),
+            self.clock,
+        );
+        if message {
+            let body = serde_json::to_string(&wire::HandshakeResponse {
+                protocol: wire::PROTOCOL,
+                store_id: self.context.store_id.clone(),
+                stream: self.context.stream.clone(),
+                head: 0,
+                projection_generation: "1".into(),
+            })
+            .unwrap();
+            socket_event(
+                &mut self.control,
+                &socket,
+                serde_json::json!({"event":"message","body":body}),
+                self.clock,
+            );
+        }
+        self.clock += open_ms;
+        socket_event(
+            &mut self.control,
+            &socket,
+            serde_json::json!({"event":"closed"}),
+            self.clock,
+        );
+        let (timer, millis) = timer_millis(&mut self.control);
+        self.control
+            .receive(
+                &timer,
+                axton_client::runtime::EffectOutcome {
+                    ok: true,
+                    value: None,
+                    error: None,
+                },
+                self.clock,
+            )
+            .unwrap();
+        self.handshake = handshake_effect(&mut self.control).unwrap();
+        millis
+    }
+}
+#[test]
+fn a_socket_that_stayed_open_and_is_closed_by_the_server_reconnects_at_the_base_delay() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = client(&d.path().join("db"));
+    let mut cycles = Cycles::new(&mut c);
+    let delays: Vec<_> = (0..8).map(|_| cycles.cycle(60_000, false)).collect();
+    assert_eq!(delays, [500; 8]);
+}
+#[test]
+fn a_socket_that_opens_and_closes_at_once_keeps_backing_off() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = client(&d.path().join("db"));
+    let mut cycles = Cycles::new(&mut c);
+    let delays: Vec<_> = (0..8).map(|_| cycles.cycle(0, false)).collect();
+    assert_eq!(delays, [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000]);
+}
+#[test]
+fn an_admitted_socket_message_resets_the_backoff() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = client(&d.path().join("db"));
+    let mut cycles = Cycles::new(&mut c);
+    assert_eq!(cycles.cycle(0, false), 500);
+    assert_eq!(cycles.cycle(0, false), 1000);
+    assert_eq!(cycles.cycle(0, false), 2000);
+    assert_eq!(cycles.cycle(0, true), 500);
+}

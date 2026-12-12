@@ -344,6 +344,106 @@ import Testing
     await client.close()
   }
 
+  /// Release without `close()` while the connection's requests are in flight
+  /// or about to start. Even rounds: the handshake stalls at the backend, in
+  /// flight when the bridge goes. Odd rounds: the token call waits until the
+  /// bridge is gone, so the request starts after its session was
+  /// invalidated, which raised an Objective-C exception before `HTTPSession`.
+  @Test func releaseWithoutCloseWhileRequestsRunOrStartNeverCrashes() async throws {
+    let server = try StubServer { _ in nil }
+    let port = try await server.start()
+    defer { server.stop() }
+    let directory = try TemporaryDirectory()
+    defer { directory.remove() }
+    let rounds = 500
+    let lateRequests = Mutex(0)
+    var released: [WeakReference<Bridge>] = []
+    for round in 0..<rounds {
+      let gone = Mutex<WeakReference<Bridge>?>(nil)
+      var configuration = Self.configuration(port)
+      if round % 2 == 1 {
+        // Ignores cancellation, as a token provider may: the bridge's
+        // `deinit` cancels the effect task, and the request still starts.
+        configuration.token = {
+          while true {
+            if let bridge = gone.withLock({ $0 }), bridge.value == nil { break }
+            await Task.detached { try? await Task.sleep(for: .milliseconds(1)) }.value
+          }
+          lateRequests.withLock { $0 += 1 }
+          return "tok-1"
+        }
+      }
+      let file = directory.file("store-\(round % 8).db")
+      let settings = configuration
+      var client: Client? = try await within(10, "open \(round)") {
+        while true {
+          do {
+            return try await Client.open(
+              at: file, schema: entrySchema, stream: "User:a", connection: settings)
+          } catch let error as AxtonError where error.code == .storeInUse {
+            try await Task.sleep(for: .milliseconds(2))
+          }
+        }
+      }
+      let bridge = WeakReference(client!.bridge)
+      released.append(bridge)
+      gone.withLock { $0 = bridge }
+      if round % 2 == 0 {
+        try await eventually(10, "handshake \(round) at the backend") {
+          server.requests.count > round / 2
+        }
+      }
+      client = nil
+    }
+    try await eventually(30, "every late request sent after its bridge went") {
+      lateRequests.withLock { $0 } == rounds / 2
+    }
+    try await Task.sleep(for: .milliseconds(200))
+    let all = released
+    try await eventually(30, "every released bridge freed") { all.allSatisfy { $0.value == nil } }
+  }
+
+  /// Stopping a connection invalidates its session while its effects (the
+  /// handshake, behind a token call of up to 2 ms) may still be starting
+  /// requests; a Query right after must fail or succeed, never crash. 200
+  /// rounds on one client. Before `HTTPSession` this aborted the process.
+  @Test func stoppingAConnectionWhileRequestsStartNeverCrashes() async throws {
+    let server = try StubServer { request in
+      request.path.hasSuffix("/sync/actions")
+        ? Self.lookupAnswer(request) : Self.emptyBackground(request)
+    }
+    let port = try await server.start()
+    defer { server.stop() }
+    let directory = try TemporaryDirectory()
+    defer { directory.remove() }
+    let client = try await Client.open(at: directory.file(), schema: entrySchema, stream: "User:a")
+    var configuration = Self.configuration(port, directTimeout: .seconds(2))
+    configuration.token = {
+      try await Task.sleep(for: .microseconds(Int.random(in: 0...2000)))
+      return "tok-1"
+    }
+    for round in 0..<200 {
+      let connection = try await client.connect(configuration)
+      let query = { @Sendable in
+        Task { try await client.invokeQuery("Lookup", version: 1, arguments: [:], store: false) { $0 } }
+      }
+      let before = query()
+      if round % 2 == 0 { try await Task.sleep(for: .microseconds(Int.random(in: 0...1000))) }
+      await connection.close()
+      let after = query()
+      for task in [before, after] {
+        _ = try await within(10, "query \(round)") { await task.result }
+      }
+    }
+    // The client is still usable, and a new connection still answers.
+    _ = try await client.connect(Self.configuration(port))
+    let rows = try await client.invokeQuery("Lookup", version: 1, arguments: [:], store: false) {
+      try [Entry](jsonValue: $0)
+    }
+    #expect(rows == [Entry(id: "e", text: "snapshot")])
+    await client.close()
+  }
+
   /// The transport's answers, without the core: status, admission refusal,
   /// 401, transport failure and an unknown route.
   @Test func theHTTPEffectMapsEachAnswer() async throws {
@@ -361,7 +461,7 @@ import Testing
     defer { server.stop() }
     let transport = HTTPTransport(
       ConnectionConfiguration(url: URL(string: "http://127.0.0.1:\(port)")!, token: { "t" }))
-    defer { transport.session.invalidateAndCancel() }
+    defer { transport.session.invalidate() }
 
     let ok = await transport.post(route: "handshake", body: "{}")
     #expect(ok.wire == .object(["ok": .bool(true), "value": .string("ok body")]))
@@ -379,6 +479,6 @@ import Testing
       ConnectionConfiguration(url: URL(string: "http://127.0.0.1:1")!, token: { "t" }))
     let down = await unreachable.post(route: "pull", body: "{}")
     #expect(!down.ok && down.status == nil)
-    unreachable.session.invalidateAndCancel()
+    unreachable.session.invalidate()
   }
 }

@@ -173,8 +173,15 @@ enum AxtonDate {
   /// A date outside `range` (`Date.distantFuture` is inside) is clamped to
   /// its nearest end, so converting never traps; NaN, which `Date` can hold,
   /// becomes the lower end.
+  ///
+  /// A `Date` is a `Double` of seconds since 2001, so a whole millisecond far
+  /// from 1970 may come back a few ulps below itself (1899-12-31T23:59:59.999
+  /// as ….998999…). A value within four ulps of a whole millisecond is that
+  /// millisecond; anything else is truncated.
   static func milliseconds(_ date: Date) -> Int64 {
-    let millis = (date.timeIntervalSince1970 * 1000).rounded(.down)
+    let exact = date.timeIntervalSince1970 * 1000
+    let nearest = exact.rounded()
+    let millis = abs(exact - nearest) <= exact.ulp * 4 ? nearest : exact.rounded(.down)
     guard millis >= Double(range.lowerBound) else { return range.lowerBound }
     guard millis <= Double(range.upperBound) else { return range.upperBound }
     return Int64(millis)
@@ -184,25 +191,59 @@ enum AxtonDate {
     Date(timeIntervalSince1970: Double(milliseconds) / 1000)
   }
 
+  /// Formats `milliseconds`, which `milliseconds(_:)` keeps within `range`.
+  /// Calendar arithmetic is integer, proleptic Gregorian (no `gmtime`, whose
+  /// range is the platform's).
   static func format(_ milliseconds: Int64) -> String {
     let (seconds, millis) = floorDivide(milliseconds, 1000)
-    var time = time_t(seconds)
-    var parts = tm()
-    gmtime_r(&time, &parts)
-    func pad(_ value: Int32, _ width: Int) -> String {
+    let (days, secondOfDay) = floorDivide(seconds, 86_400)
+    let (year, month, day) = civil(fromDays: days)
+    func pad(_ value: Int64, _ width: Int) -> String {
       let text = String(value)
       return String(repeating: "0", count: max(0, width - text.count)) + text
     }
     return
-      "\(pad(parts.tm_year + 1900, 4))-\(pad(parts.tm_mon + 1, 2))-\(pad(parts.tm_mday, 2))"
-      + "T\(pad(parts.tm_hour, 2)):\(pad(parts.tm_min, 2)):\(pad(parts.tm_sec, 2))"
-      + ".\(pad(Int32(millis), 3))Z"
+      "\(pad(year, 4))-\(pad(month, 2))-\(pad(day, 2))"
+      + "T\(pad(secondOfDay / 3600, 2)):\(pad(secondOfDay / 60 % 60, 2)):\(pad(secondOfDay % 60, 2))"
+      + ".\(pad(millis, 3))Z"
   }
 
   private static func floorDivide(_ value: Int64, _ divisor: Int64) -> (Int64, Int64) {
     let quotient = value / divisor
     let remainder = value % divisor
     return remainder < 0 ? (quotient - 1, remainder + divisor) : (quotient, remainder)
+  }
+
+  /// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's
+  /// `days_from_civil`).
+  static func days(year: Int64, month: Int64, day: Int64) -> Int64 {
+    let y = month <= 2 ? year - 1 : year
+    let era = (y >= 0 ? y : y - 399) / 400
+    let yearOfEra = y - era * 400
+    let dayOfYear = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+    let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+    return era * 146_097 + dayOfEra - 719_468
+  }
+
+  /// The inverse of `days(year:month:day:)` (`civil_from_days`).
+  static func civil(fromDays days: Int64) -> (year: Int64, month: Int64, day: Int64) {
+    let z = days + 719_468
+    let era = (z >= 0 ? z : z - 146_096) / 146_097
+    let dayOfEra = z - era * 146_097
+    let yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36_524 - dayOfEra / 146_096) / 365
+    let dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100)
+    let shifted = (5 * dayOfYear + 2) / 153
+    let day = dayOfYear - (153 * shifted + 2) / 5 + 1
+    let month = shifted < 10 ? shifted + 3 : shifted - 9
+    return (yearOfEra + era * 400 + (month <= 2 ? 1 : 0), month, day)
+  }
+
+  static func daysInMonth(year: Int64, month: Int64) -> Int64 {
+    switch month {
+    case 2: (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 ? 29 : 28
+    case 4, 6, 9, 11: 30
+    default: 31
+    }
   }
 
   /// `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM)`, as milliseconds; digits past
@@ -248,22 +289,18 @@ enum AxtonDate {
     } else if index < bytes.count, bytes[index] == UInt8(ascii: "+") || bytes[index] == UInt8(ascii: "-") {
       let sign = bytes[index] == UInt8(ascii: "-") ? -1 : 1
       index += 1
-      guard let hours = digits(2), expect(":"), let minutes = digits(2) else { return nil }
+      guard let hours = digits(2), expect(":"), let minutes = digits(2), hours < 24, minutes < 60
+      else { return nil }
       offset = sign * (hours * 3600 + minutes * 60)
     } else {
       return nil
     }
-    guard index == bytes.count, (1...12).contains(month), (1...31).contains(day), hour < 24,
+    guard index == bytes.count, (1...12).contains(month),
+      (1...daysInMonth(year: Int64(year), month: Int64(month))).contains(Int64(day)), hour < 24,
       minute < 60, second < 61
     else { return nil }
-    var parts = tm()
-    parts.tm_year = Int32(year - 1900)
-    parts.tm_mon = Int32(month - 1)
-    parts.tm_mday = Int32(day)
-    parts.tm_hour = Int32(hour)
-    parts.tm_min = Int32(minute)
-    parts.tm_sec = Int32(second)
-    let seconds = Int64(timegm(&parts)) - Int64(offset)
+    let dayCount = days(year: Int64(year), month: Int64(month), day: Int64(day))
+    let seconds = dayCount * 86_400 + Int64(hour * 3600 + minute * 60 + second) - Int64(offset)
     return seconds * 1000 + Int64(millis)
   }
 }

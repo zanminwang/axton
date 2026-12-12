@@ -115,13 +115,80 @@ final class WeakReference<Target: AnyObject & Sendable>: Sendable {
   var value: Target? { storage.withLock { $0.target } }
 }
 
+/// One connection's `URLSession`, invalidated once.
+///
+/// Creating a task on an invalidated session raises an Objective-C exception,
+/// which no Swift `catch` stops. So a request is created and started under
+/// the same lock that `invalidate()` sets its flag under: one that comes
+/// later fails as cancelled, and one that came first is cancelled by
+/// `invalidateAndCancel()`. Effect tasks may outlive the bridge and the
+/// connection (a token call still running, say); they never touch the
+/// `URLSession` directly.
+final class HTTPSession: Sendable {
+  private let session: URLSession
+  private let invalidated = Mutex(false)
+
+  init(_ configuration: URLSessionConfiguration) {
+    session = URLSession(configuration: configuration)
+  }
+
+  /// End the session: requests in flight are cancelled, later ones refused.
+  /// Idempotent.
+  func invalidate() {
+    let first = invalidated.withLock { invalidated in
+      defer { invalidated = true }
+      return !invalidated
+    }
+    if first { session.invalidateAndCancel() }
+  }
+
+  /// Send `request`. Cancelling the calling task cancels it. Throws
+  /// `URLError(.cancelled)` once the session is invalidated.
+  func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+    let started = Mutex<(task: URLSessionDataTask?, cancelled: Bool)>((nil, false))
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        let task = invalidated.withLock { invalidated -> URLSessionDataTask? in
+          guard !invalidated else { return nil }
+          let task = session.dataTask(with: request) { data, response, error in
+            if let error {
+              continuation.resume(throwing: error)
+            } else if let data, let response {
+              continuation.resume(returning: (data, response))
+            } else {
+              continuation.resume(throwing: URLError(.badServerResponse))
+            }
+          }
+          task.resume()
+          return task
+        }
+        guard let task else {
+          continuation.resume(throwing: URLError(.cancelled))
+          return
+        }
+        let cancelled = started.withLock { started in
+          started.task = task
+          return started.cancelled
+        }
+        if cancelled { task.cancel() }
+      }
+    } onCancel: {
+      let task = started.withLock { started in
+        started.cancelled = true
+        return started.task
+      }
+      task?.cancel()
+    }
+  }
+}
+
 /// The `http` effect: `POST <base path>/sync/<route>` on one ephemeral
 /// `URLSession` per connection (design §4.10, rule 6; §6).
 struct HTTPTransport: Sendable {
   let base: URL
   let token: @Sendable () async throws -> String
   let headers: [String: String]
-  let session: URLSession
+  let session: HTTPSession
 
   init(_ configuration: ConnectionConfiguration) {
     base = configuration.url
@@ -133,7 +200,7 @@ struct HTTPTransport: Sendable {
     sessionConfiguration.httpCookieStorage = nil
     sessionConfiguration.urlCache = nil
     sessionConfiguration.requestCachePolicy = .reloadIgnoringLocalCacheData
-    session = URLSession(configuration: sessionConfiguration)
+    session = HTTPSession(sessionConfiguration)
   }
 
   /// The endpoint for `path` under the base URL's path, `http(s)` or `ws(s)`.

@@ -150,7 +150,7 @@ public final class Client: Sendable {
           return nil
         })
     } catch {
-      transport.session.invalidateAndCancel()
+      transport.session.invalidate()
       throw error
     }
     return handle

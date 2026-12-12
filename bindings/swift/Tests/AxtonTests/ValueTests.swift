@@ -180,6 +180,98 @@ import Testing
     #expect(try Date(jsonValue: latest) == Date(timeIntervalSince1970: 253_402_300_799.999).axtonPrecision)
   }
 
+  /// Every calendar boundary, against what the Rust core stores for the same
+  /// text (`chrono` 0.4.45: `parse_from_rfc3339`, then UTC with millisecond
+  /// digits). The arithmetic is integer and proleptic Gregorian; `timegm`
+  /// answered -1 before 1900, so 1899-12-31 read back as 1969-12-31T23:59:59.
+  /// Dart's `DateTime.parse` agrees on every valid date; it rolls an invalid
+  /// day or month over (2023-02-29 as 03-01) where the core and this client
+  /// refuse it.
+  static let dateCases: [(String, String?)] = [
+    ("0000-01-01T00:00:00Z", "0000-01-01T00:00:00.000Z"),
+    ("0000-01-01T00:00:00.000Z", "0000-01-01T00:00:00.000Z"),
+    ("0001-01-01T00:00:00Z", "0001-01-01T00:00:00.000Z"),
+    ("0001-01-01T00:30:00+01:00", "0000-12-31T23:30:00.000Z"),
+    ("1899-12-31T00:00:00Z", "1899-12-31T00:00:00.000Z"),
+    ("1899-12-31T23:59:59.999Z", "1899-12-31T23:59:59.999Z"),
+    ("1899-12-31T23:30:00-01:00", "1900-01-01T00:30:00.000Z"),
+    ("1900-01-01T00:00:00Z", "1900-01-01T00:00:00.000Z"),
+    ("1900-02-28T12:00:00Z", "1900-02-28T12:00:00.000Z"),
+    ("1900-02-29T00:00:00Z", nil),
+    ("1969-12-31T23:59:59Z", "1969-12-31T23:59:59.000Z"),
+    ("1969-12-31T23:59:59.5Z", "1969-12-31T23:59:59.500Z"),
+    ("1970-01-01T00:00:00Z", "1970-01-01T00:00:00.000Z"),
+    ("1970-01-01T00:00:00.001+00:00", "1970-01-01T00:00:00.001Z"),
+    ("2000-02-29T12:00:00+05:30", "2000-02-29T06:30:00.000Z"),
+    ("2023-02-29T00:00:00Z", nil),
+    ("2024-02-29T23:59:59.999-08:00", "2024-03-01T07:59:59.999Z"),
+    ("2025-12-12T00:40:00.1234567Z", "2025-12-12T00:40:00.123Z"),
+    ("9999-12-31T23:59:59.999Z", "9999-12-31T23:59:59.999Z"),
+    ("9999-12-31T23:59:59.9999Z", "9999-12-31T23:59:59.999Z"),
+    ("2000-13-01T00:00:00Z", nil),
+  ]
+
+  @Test func datesMatchTheCoreAtEveryBoundary() throws {
+    for (text, stored) in Self.dateCases {
+      guard let stored else {
+        #expect(AxtonDate.parse(text) == nil, "\(text)")
+        #expect(throws: AxtonError.self) { try Date(jsonValue: .string(text)) }
+        continue
+      }
+      let date = try Date(jsonValue: .string(text))
+      #expect(date.jsonValue == .string(stored), "\(text)")
+      // What the core stores reads back to the same instant and text.
+      #expect(try Date(jsonValue: .string(stored)) == date, "\(stored)")
+      #expect(AxtonDate.parse(stored).map(AxtonDate.format) == stored)
+    }
+  }
+
+  /// Integer day arithmetic round-trips every day of the wire range, and
+  /// consecutive days are consecutive dates.
+  @Test func dayArithmeticRoundTripsEveryDayOfTheWireRange() {
+    let first = AxtonDate.days(year: 0, month: 1, day: 1)
+    let last = AxtonDate.days(year: 9999, month: 12, day: 31)
+    #expect(first == -719_528)
+    #expect(last == 2_932_896)
+    #expect(AxtonDate.days(year: 1970, month: 1, day: 1) == 0)
+    #expect(AxtonDate.days(year: 1900, month: 1, day: 1) == -25_567)
+    var wrong: [Int64] = []
+    var previous = AxtonDate.civil(fromDays: first)
+    for day in (first + 1)...last {
+      let civil = AxtonDate.civil(fromDays: day)
+      let next =
+        previous.day < AxtonDate.daysInMonth(year: previous.year, month: previous.month)
+        ? (previous.year, previous.month, previous.day + 1)
+        : previous.month < 12 ? (previous.year, previous.month + 1, 1) : (previous.year + 1, 1, 1)
+      if civil != next || AxtonDate.days(year: civil.year, month: civil.month, day: civil.day) != day {
+        wrong.append(day)
+      }
+      previous = civil
+    }
+    #expect(wrong.isEmpty, "\(wrong.prefix(5))")
+  }
+
+  /// The parser's nesting limit is real: 128 levels parse and encode, 129
+  /// do not, without exhausting the stack (debug builds and TSan included).
+  @Test func nestingIsLimitedTo128LevelsBothWays() async throws {
+    func nested(_ depth: Int) -> String {
+      String(repeating: "[", count: depth) + String(repeating: "]", count: depth)
+    }
+    // On a cooperative-pool thread, whose stack is smaller than the main one.
+    try await Task.detached {
+      let deepest = try JSONValue.parse(nested(128))
+      #expect(try deepest.encoded() == nested(128))
+      #expect(throws: AxtonError.self) { try JSONValue.parse(nested(129)) }
+      #expect(throws: AxtonError.self) { try JSONValue.parse(nested(100_000)) }
+      #expect(throws: AxtonError.self) { try JSONValue.array([deepest]).encoded() }
+      #expect(JSONValue.parseBatch("[" + nested(127) + "]").count == 1)
+      if case .failure = JSONValue.parseBatch("[" + nested(128) + "]").first {
+      } else {
+        Issue.record("a 129-level batch parsed")
+      }
+    }.value
+  }
+
   /// A drained batch parses event by event.
   @Test func aBatchParsesEachEventOnItsOwn() throws {
     func shape(_ text: String) -> [String] {

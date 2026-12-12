@@ -124,7 +124,7 @@ actor Bridge {
     for task in effects.values { task.cancel() }
     if let current = connection {
       current.handle.markStopped()
-      current.transport.session.invalidateAndCancel()
+      current.transport.session.invalidate()
     }
     for call in calls.values { call.core?.close() }
     for route in routes.values { route.continuation.resume(throwing: AxtonError.closed) }
@@ -285,7 +285,7 @@ actor Bridge {
     guard let current = connection, current.handle === handle else { return }
     connection = nil
     handlers["http"] = nil
-    current.transport.session.invalidateAndCancel()
+    current.transport.session.invalidate()
     currentConnection.withLock { if $0 === handle { $0 = nil } }
   }
 

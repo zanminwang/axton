@@ -74,7 +74,18 @@ extension JSONValue {
 /// A JSON reader and writer that keeps integers, other numbers and booleans
 /// apart, which `JSONSerialization` does not.
 enum JSONText {
+  /// The deepest nesting read or written: 128 arrays or objects, the limit
+  /// of the core's parser (`serde_json`), so nothing the core accepts or
+  /// emits is refused. Both directions recurse; the limit keeps the stack
+  /// well within a secondary thread's 512 KiB, debug builds and Thread
+  /// Sanitizer included.
+  static let maximumDepth = 128
+
   static func write(_ value: JSONValue, to output: inout String) throws {
+    try write(value, depth: 0, to: &output)
+  }
+
+  private static func write(_ value: JSONValue, depth: Int, to output: inout String) throws {
     switch value {
     case .null: output += "null"
     case .bool(let bool): output += bool ? "true" : "false"
@@ -87,13 +98,15 @@ enum JSONText {
       output += "\(double)"
     case .string(let string): writeString(string, to: &output)
     case .array(let array):
+      try checkDepth(depth)
       output += "["
       for (index, element) in array.enumerated() {
         if index > 0 { output += "," }
-        try write(element, to: &output)
+        try write(element, depth: depth + 1, to: &output)
       }
       output += "]"
     case .object(let object):
+      try checkDepth(depth)
       output += "{"
       var first = true
       for (key, element) in object {
@@ -101,9 +114,15 @@ enum JSONText {
         first = false
         writeString(key, to: &output)
         output += ":"
-        try write(element, to: &output)
+        try write(element, depth: depth + 1, to: &output)
       }
       output += "}"
+    }
+  }
+
+  private static func checkDepth(_ depth: Int) throws {
+    guard depth < maximumDepth else {
+      throw AxtonError(.invalidArgument, message: "JSON nested deeper than \(maximumDepth)")
     }
   }
 
@@ -229,9 +248,11 @@ enum JSONText {
     }
 
     private mutating func value(depth: Int) throws -> JSONValue {
-      guard depth < 512 else { throw failure("nested too deeply") }
       skipWhitespace()
       guard index < bytes.count else { throw failure("unexpected end") }
+      if bytes[index] == UInt8(ascii: "{") || bytes[index] == UInt8(ascii: "[") {
+        guard depth < JSONText.maximumDepth else { throw failure("nested deeper than \(JSONText.maximumDepth)") }
+      }
       switch bytes[index] {
       case UInt8(ascii: "{"):
         index += 1

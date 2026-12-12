@@ -14,6 +14,8 @@ cd "$root"
 
 module="AxtonMobileFFI"
 header="$root/bindings/mobile/include/axton_mobile.h"
+# The React Native pod carries its own copy of the declarations.
+react_native_header="$root/packages/frontend/client-react-native/native-module/ios/AxtonNative.h"
 output="$root/bindings/swift/$module.xcframework"
 work="$root/target/swift-xcframework"
 targets=(aarch64-apple-darwin aarch64-apple-ios-sim aarch64-apple-ios)
@@ -45,8 +47,26 @@ module $module {
 }
 MAP
 
+# The AXTON declarations of a header, one per line. The preprocessor removes
+# comments; includes are dropped first, so no SDK is needed.
+declarations() {
+  grep -vE '^[[:space:]]*#[[:space:]]*(include|import)' "$1" \
+    | xcrun clang -E -P -x c - \
+    | tr -s ' \t' ' ' \
+    | grep -E '^(typedef .*\(\*axton_|[A-Za-z_][A-Za-z0-9_ *]*[ *]axton_mobile_[A-Za-z0-9_]+ ?\()' \
+    | sort
+}
+
+declarations "$header" >"$work/declarations.txt"
+declarations "$react_native_header" >"$work/declarations.react-native.txt"
+if ! diff -u "$work/declarations.txt" "$work/declarations.react-native.txt"; then
+  echo "$react_native_header and $header declare different functions" >&2
+  exit 1
+fi
+
 # The header is the list of exports: one `_name` line per declared function.
-grep -oE 'axton_mobile_[a-z_]+\(' "$header" | tr -d '(' | sort -u | sed 's/^/_/' >"$work/exports.txt"
+sed -nE 's/^[A-Za-z_][A-Za-z0-9_ *]*[ *](axton_mobile_[A-Za-z0-9_]+) ?\(.*/_\1/p' \
+  "$work/declarations.txt" | sort -u >"$work/exports.txt"
 if [[ ! -s "$work/exports.txt" ]]; then
   echo "no functions found in $header" >&2
   exit 1
@@ -56,10 +76,29 @@ while read -r symbol; do
   force+=(-u "$symbol")
 done <"$work/exports.txt"
 
-# Defined global symbols of a library. Apple's `nm` exits non-zero on the
-# archive members that carry Rust's LLVM bitcode, which it cannot read.
+# Defined global symbols of a library; any `nm` failure stops the build.
 exported() {
-  { nm -gU "$1" 2>/dev/null || true; } | awk 'NF >= 3 {print $NF}' | sort -u
+  local symbols
+  symbols="$(nm -gU "$1")" || return 1
+  awk 'NF >= 3 {print $NF}' <<<"$symbols" | sort -u
+}
+
+# The same for the Rust static library, where Apple's `nm` cannot read the
+# members that carry Rust's LLVM bitcode (the standard library's) and exits
+# non-zero. Only that error is tolerated, and never for an AXTON crate.
+exported_by_cargo() {
+  local symbols status=0 errors="$work/nm.errors"
+  symbols="$(nm -gU "$1" 2>"$errors")" || status=$?
+  if ((status != 0)); then
+    if ! grep -q 'Unknown attribute kind' "$errors" \
+      || grep -vE '^$|Unknown attribute kind|: no symbols$' "$errors" >&2 \
+      || grep -E '\(axton_[^)]*\): Unknown attribute kind' "$errors" >&2; then
+      cat "$errors" >&2
+      echo "nm failed on $1 (exit $status)" >&2
+      return 1
+    fi
+  fi
+  awk 'NF >= 3 {print $NF}' <<<"$symbols" | sort -u
 }
 
 libraries=()
@@ -68,7 +107,7 @@ for target in "${targets[@]}"; do
   built="$root/target/$target/release/libaxton_mobile.a"
 
   # Every symbol the Rust crate exports must be declared in the header.
-  exported "$built" | { grep '^_axton_mobile_' || true; } >"$work/$target.built.txt"
+  exported_by_cargo "$built" | { grep '^_axton_mobile_' || true; } >"$work/$target.built.txt"
   if ! diff -u "$work/exports.txt" "$work/$target.built.txt"; then
     echo "$header and the symbols exported by $built differ" >&2
     exit 1
@@ -82,7 +121,7 @@ for target in "${targets[@]}"; do
   mkdir -p "$work/$target"
   xcrun ld -r -arch arm64 -platform_version "${platform[@]}" -exported_symbols_list "$work/exports.txt" "${force[@]}" \
     "$built" -o "$work/$target/axton_mobile.o"
-  xcrun libtool -static -o "$work/$target/libaxton_mobile.a" "$work/$target/axton_mobile.o" 2>/dev/null
+  xcrun libtool -static -o "$work/$target/libaxton_mobile.a" "$work/$target/axton_mobile.o"
 
   exported "$work/$target/libaxton_mobile.a" >"$work/$target.final.txt"
   if ! diff -u "$work/exports.txt" "$work/$target.final.txt"; then
@@ -93,6 +132,10 @@ for target in "${targets[@]}"; do
 done
 
 xcodebuild -create-xcframework "${libraries[@]}" -output "$output"
+for target in "${targets[@]}"; do
+  echo "nm -gU $target:"
+  nm -gU "$work/$target/libaxton_mobile.a"
+done
 echo "exports:"
 sed 's/^_/  /' "$work/exports.txt"
 du -sh "$output"

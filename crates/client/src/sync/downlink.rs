@@ -18,9 +18,10 @@ enum Flight {
     Retry,
     Refresh,
 }
-/// A socket that stayed open this long proved the connection healthy. Long
-/// enough that a server which accepts and immediately drops (auth or load
-/// failure) keeps backing off; short against real idle timeouts (minutes).
+/// A socket that stayed up this long after the server's acknowledgement
+/// frame, with no failure pending, proved the connection healthy. Long enough
+/// that a server which acknowledges and then drops keeps backing off; short
+/// against real idle timeouts (minutes).
 const HEALTHY_SOCKET_MS: u64 = 5_000;
 pub struct Control {
     context: wire::RequestContext,
@@ -42,8 +43,15 @@ pub struct Control {
     freezing: bool,
     wake_after_needs: bool,
     waiting_push: Option<wire::MutationRequest>,
+    /// Consecutive failures since the last evidence of health; sets the retry
+    /// delay. Every failure kind counts here, and only work that succeeded
+    /// end to end resets it: a pull response, a push acknowledgement, a socket
+    /// delivery that advances the committed cursor, or a socket that stayed
+    /// healthy for `HEALTHY_SOCKET_MS`. The handshake and the socket's
+    /// acknowledgement frame are neutral: they succeed on every reconnect.
     failures: u32,
-    socket_opened_at: Option<u64>,
+    /// When the current socket's acknowledgement frame arrived.
+    socket_acked_at: Option<u64>,
     epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     refresh_auth: bool,
     refreshing: bool,
@@ -75,7 +83,7 @@ impl Control {
             wake_after_needs: false,
             waiting_push: None,
             failures: 0,
-            socket_opened_at: None,
+            socket_acked_at: None,
             epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             refresh_auth: false,
             refreshing: false,
@@ -110,7 +118,7 @@ impl Control {
         Ok(())
     }
     fn handshake(&mut self) -> Result<()> {
-        self.socket_opened_at = None;
+        self.socket_acked_at = None;
         self.retire_bootstrap_prefetch();
         self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.applying = false;
@@ -150,7 +158,7 @@ impl Control {
         self.applying_plan = None;
         self.connected = false;
         self.live = false;
-        self.socket_opened_at = None;
+        self.socket_acked_at = None;
         self.network_state = None;
         for id in self.flights.keys() {
             self.events.push(Event::CancelEffect {
@@ -248,6 +256,11 @@ impl Control {
                 self.refresh_waiters.clear();
             }
             self.flights.remove(id);
+            if matches!(flight, Flight::Socket) {
+                // Bindings report every end of a socket, a normal close
+                // included, as a failed result.
+                self.socket_ended(now);
+            }
             let (message, status) = outcome
                 .error
                 .map_or(("network failed".into(), None), |e| (e.message, e.status));
@@ -273,19 +286,12 @@ impl Control {
             match serde_json::from_value::<SocketEvent>(outcome.value.unwrap_or_default())? {
                 SocketEvent::Opened => {
                     self.live = true;
-                    self.socket_opened_at = Some(now);
                     self.schedule(now)?;
                 }
                 SocketEvent::Closed | SocketEvent::Overflow => {
                     self.flights.remove(id);
                     self.live = false;
-                    if self
-                        .socket_opened_at
-                        .take()
-                        .is_some_and(|at| now.saturating_sub(at) >= HEALTHY_SOCKET_MS)
-                    {
-                        self.failures = 0;
-                    }
+                    self.socket_ended(now);
                     // Missing socket fragments cannot be fetched from a server
                     // cache. Retire incomplete ordinary responses immediately;
                     // repair reconstructs current state from committed B/C.
@@ -305,7 +311,9 @@ impl Control {
                             store_id: self.context.store_id.clone(),
                             stream: self.context.stream.clone(),
                         })?;
-                        self.failures = 0;
+                        // Sent first on every socket: neutral, but it starts
+                        // the window `socket_ended` measures.
+                        self.socket_acked_at.get_or_insert(now);
                         self.delivery_head = self.delivery_head.max(ack.head);
                         // The socket handshake reports the generation too; one
                         // Store path adopts it like the HTTP handshake's.
@@ -320,7 +328,6 @@ impl Control {
                         return Err(invalid("invalid socket delivery purpose"));
                     }
                     response.header.context.admit_store(&self.context)?;
-                    self.failures = 0;
                     if response.header.context.materialization != self.context.materialization {
                         wire::Validate::validate(&response.header)?;
                         self.delivery_head = self.delivery_head.max(response.header.observed_head);
@@ -354,6 +361,12 @@ impl Control {
                     }
                     self.queue
                         .receive(&response.header, &response.parts, &self.context, now)?;
+                    // Real data the Store can apply now. The page the server
+                    // drains from its head on every socket covers nothing new
+                    // and does not count.
+                    if advances_prefix {
+                        self.failures = 0;
+                    }
                     self.delivery_head = self.delivery_head.max(response.header.observed_head);
                     self.schedule(now)?;
                 }
@@ -389,7 +402,6 @@ impl Control {
                 let response: wire::DeliveryResponse = serde_json::from_str(&body)?;
                 response.admit(&request, &self.context)?;
                 response.require_complete()?;
-                self.failures = 0;
                 self.delivery_head = self.delivery_head.max(response.header.observed_head);
                 let speculative =
                     request.bootstrap && request.after > self.status.bootstrap_cursor.unwrap_or(0);
@@ -408,6 +420,8 @@ impl Control {
                     self.queue
                         .receive(&response.header, &response.parts, &self.context, now)?;
                 }
+                // Admitted, complete and staged: the pull worked end to end.
+                self.failures = 0;
                 self.schedule(now)?;
             }
             Flight::Push(request) => {
@@ -447,6 +461,18 @@ impl Control {
             }
             Flight::Socket => self.handshake(),
             _ => Ok(()),
+        }
+    }
+    /// The socket ended. If the server acknowledged it and it then stayed up
+    /// for `HEALTHY_SOCKET_MS` with no failure pending, the end is routine (an
+    /// idle timeout, a deploy): reset, so the reconnect waits the base delay.
+    fn socket_ended(&mut self, now: u64) {
+        let healthy = self
+            .socket_acked_at
+            .take()
+            .is_some_and(|at| now.saturating_sub(at) >= HEALTHY_SOCKET_MS);
+        if healthy && !self.flights.values().any(|f| matches!(f, Flight::Retry)) {
+            self.failures = 0;
         }
     }
     fn retry(&mut self, message: String) {

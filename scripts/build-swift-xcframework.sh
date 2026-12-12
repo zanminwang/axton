@@ -23,8 +23,8 @@ targets=(aarch64-apple-darwin aarch64-apple-ios-sim aarch64-apple-ios)
 # The minimum OS versions of bindings/swift/Package.swift. Without them the
 # bundled SQLite is compiled for the installed SDK's version, and an
 # application that targets an older OS links it with a warning.
-export MACOSX_DEPLOYMENT_TARGET=12.0
-export IPHONEOS_DEPLOYMENT_TARGET=15.0
+export MACOSX_DEPLOYMENT_TARGET=15.0
+export IPHONEOS_DEPLOYMENT_TARGET=18.0
 
 installed="$(rustup target list --installed)"
 for target in "${targets[@]}"; do

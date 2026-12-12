@@ -1,0 +1,395 @@
+import Foundation
+
+/// The compiled schema, embedded in generated code as JSON text.
+public struct Schema: Sendable {
+  let json: String
+  public init(json: String) {
+    self.json = json
+  }
+}
+
+/// Marks the runtime interface generated code was written against. A runtime
+/// that breaks the interface removes `V1`, so stale generated code stops compiling.
+public enum GeneratedContract {
+  public enum V1 {}
+}
+
+/// Host work for one prerequisite task, such as an upload, with the task's
+/// schema-declared arguments. The task is cancelled when the client closes or
+/// the runtime no longer wants the run. Throw `PrerequisiteRetry` for a
+/// transient failure; any other error fails the task with its description.
+public typealias PrerequisiteHandler = @Sendable (_ arguments: Record) async throws -> Void
+
+/// One open Store. Every method is safe to call from any task or actor.
+public final class Client: Sendable {
+  let bridge: Bridge
+
+  /// This Store's durable client identity.
+  public let clientId: String
+
+  private init(bridge: Bridge, clientId: String) {
+    self.bridge = bridge
+    self.clientId = clientId
+  }
+
+  /// Set the directory for Store ownership locks before opening any Store.
+  /// Needed only for an app group container; the default is
+  /// `Library/Application Support/AXTON` in the app's sandbox.
+  public static func configureApplicationData(at directory: URL) throws {
+    if let error = MobileCarrier.configureApplicationData(directory.path(percentEncoded: false)) {
+      throw AxtonError(runtimeMessage: error, details: nil)
+    }
+  }
+
+  /// Open the Store at `file`, creating it if absent. Works offline. With a
+  /// `connection`, connects before returning; if that fails the client is closed.
+  /// `onReport` receives background failures: once per report, in order, off
+  /// the main actor, for the client's whole life.
+  public static func open(
+    at file: URL,
+    schema: Schema,
+    stream: String,
+    connection: ConnectionConfiguration? = nil,
+    prerequisites: [String: PrerequisiteHandler] = [:],
+    onReport: (@Sendable (ClientReport) -> Void)? = nil
+  ) async throws -> Client {
+    try await open(
+      carrier: MobileCarrier(), at: file, schema: schema, stream: stream, connection: connection,
+      prerequisites: prerequisites, onReport: onReport)
+  }
+
+  static func open(
+    carrier: any Carrier,
+    at file: URL,
+    schema: Schema,
+    stream: String,
+    connection: ConnectionConfiguration?,
+    prerequisites: [String: PrerequisiteHandler],
+    onReport: (@Sendable (ClientReport) -> Void)?
+  ) async throws -> Client {
+    let parsedSchema: JSONValue
+    do {
+      parsedSchema = try JSONValue.parse(schema.json)
+    } catch let error as AxtonError {
+      throw AxtonError(.unclassified, message: "invalid schema: \(error.message)")
+    }
+    var request: Record = [
+      "type": .string("open"), "requestId": .string("1"), "path": .string(file.path(percentEncoded: false)),
+      "schema": parsedSchema, "stream": .string(stream),
+    ]
+    if !prerequisites.isEmpty {
+      request["prerequisiteHandlers"] = .array(prerequisites.keys.sorted().map(JSONValue.string))
+    }
+    var handlers: [String: EffectHandler] = ["timer": .timer]
+    if !prerequisites.isEmpty { handlers["prerequisite"] = .prerequisite(prerequisites) }
+
+    // Reports are delivered by a task of their own, so `onReport` never runs
+    // inside the dispatch loop and none is missed or reordered.
+    let (reports, continuation) = AsyncStream<ClientReport>.makeStream()
+    Task.detached {
+      for await report in reports { onReport?(report) }
+    }
+    let bridge: Bridge
+    let opened: JSONValue
+    do {
+      (bridge, opened) = try await Bridge.open(
+        carrier: carrier, request: try JSONValue.object(request).encoded(), handlers: handlers,
+        reports: continuation)
+    } catch {
+      continuation.finish()
+      throw error
+    }
+    let client = Client(bridge: bridge, clientId: opened["clientId"]?.stringValue ?? "")
+    do {
+      if let connection { try await client.connect(connection) }
+      // `open` is not interrupted; a cancelled caller does not get the client.
+      try Task.checkCancellation()
+    } catch {
+      await client.close()
+      throw error
+    }
+    return client
+  }
+
+  /// Stop the connection, end every watch and release the database. Idempotent.
+  /// Never waits behind a running transaction body. Always call it: releasing
+  /// the last reference is only a safety net.
+  public func close() async {
+    await bridge.close()
+  }
+
+  /// Replace the Store's content and delivery incarnation. Refused with
+  /// pending work unless `discardPending` is true.
+  public func resetStore(discardPending: Bool = false) async throws {
+    _ = try await write(["kind": .string("resetStore"), "discardPending": .bool(discardPending)])
+  }
+
+  // MARK: Connection
+
+  /// Start syncing with `configuration`. Only one connection may be active.
+  @discardableResult
+  public func connect(_ configuration: ConnectionConfiguration) async throws -> Connection {
+    for name in configuration.headers.keys where ConnectionConfiguration.isReserved(name) {
+      throw AxtonError(.invalidArgument, message: "reserved header \(name)")
+    }
+    guard configuration.directTimeout > .zero else {
+      throw AxtonError(.invalidArgument, message: "directTimeout must be positive")
+    }
+    let transport = HTTPTransport(configuration)
+    let handle = Connection(bridge)
+    do {
+      _ = try await bridge.task(
+        [
+          "kind": .string("connect"),
+          "directTimeoutMs": .int(configuration.directTimeoutMilliseconds),
+          "refreshAuth": .bool(configuration.refreshCredentials != nil),
+        ],
+        cancellable: false,
+        onValue: { bridge, _ in
+          bridge.install(handle, transport)
+          return nil
+        })
+    } catch {
+      transport.session.invalidate()
+      throw error
+    }
+    return handle
+  }
+
+  /// The active connection, if any.
+  public var connection: Connection? {
+    bridge.currentConnection.withLock { $0 }
+  }
+
+  // MARK: Writes
+
+  /// A named Query: one fresh backend request. Throws `CallError`.
+  public func invokeQuery<Output: Sendable>(
+    _ name: String,
+    version: Int,
+    arguments: Record,
+    store: Bool = true,
+    decode: @escaping @Sendable (JSONValue) throws -> Output
+  ) async throws -> Output {
+    let answer: Answer
+    do {
+      answer = try await bridge.task(
+        [
+          "kind": .string("invoke"), "name": .string(name), "version": .int(version),
+          "args": .object(arguments), "store": .bool(store),
+        ], cancellable: true)
+    } catch let error as AxtonError {
+      throw Self.directError(error)
+    }
+    return try Self.decodeOutcome(answer.value["outcome"] ?? .null, decode)
+  }
+
+  /// One Model through its Loader, or `nil`. Throws `CallError`.
+  public func fetchModel<Output: Sendable>(
+    _ model: String,
+    version: Int,
+    identity: Record,
+    store: Bool = true,
+    decode: @escaping @Sendable (Record) throws -> Output
+  ) async throws -> Output? {
+    var command: Record = [
+      "kind": .string("fetch"), "model": .string(model), "version": .int(version),
+      "identity": .object(identity),
+    ]
+    if !store { command["store"] = .bool(false) }
+    let answer: Answer
+    do {
+      answer = try await bridge.task(command, cancellable: true)
+    } catch let error as AxtonError {
+      if error.code.rawValue.hasPrefix("fetch.") {
+        throw CallError(
+          error.code.rawValue,
+          execution: error.code.rawValue == "fetch.invalid_options" ? .rejected : .unknown,
+          cause: Self.transportFailure(error.details) ?? error)
+      }
+      throw error
+    }
+    return try Self.decodeOutcome(answer.value["outcome"] ?? .null) { result -> Output? in
+      if case .null = result { return nil }
+      guard case .object(let record) = result else { throw mismatch(result, "a record") }
+      return try decode(record)
+    }
+  }
+
+  /// Codes of a direct call that failed after it may have been sent.
+  private static let unknownExecution: Set<String> = [
+    "action.unavailable", "action.execution_unknown", "action.observation_failed",
+  ]
+
+  /// An `invoke` task failure as the caller sees it: one of the runtime's
+  /// direct-call codes becomes a `CallError` whose execution is unknown, with
+  /// the transport failure as its cause; anything else stays an `AxtonError`.
+  private static func directError(_ error: AxtonError) -> any Error {
+    guard unknownExecution.contains(error.code.rawValue) else { return error }
+    return CallError(error.code.rawValue, execution: .unknown, cause: transportFailure(error.details))
+  }
+
+  /// The cause the runtime gave a direct failure in its `details`.
+  private static func transportFailure(_ details: Record) -> TransportFailure? {
+    guard let message = details["message"]?.stringValue else { return nil }
+    return TransportFailure(message: message, status: details["status"]?.intValue)
+  }
+
+  private static func decodeOutcome<T>(
+    _ outcome: JSONValue, _ decode: (JSONValue) throws -> T
+  ) throws -> T {
+    guard outcome["status"]?.stringValue == "succeeded" else {
+      throw CallError(
+        outcome["code"]?.stringValue ?? "action.failed",
+        execution: outcome["execution"]?.stringValue == "unknown" ? .unknown : .rejected)
+    }
+    do {
+      return try decode(outcome["result"] ?? .null)
+    } catch {
+      throw CallError("action.observation_failed", cause: error)
+    }
+  }
+
+  // MARK: Escape hatches
+
+  /// One read-only `SELECT` over Model tables.
+  public func readSQL(_ sql: String, parameters: [JSONValue] = []) async throws -> [Record] {
+    try records(
+      await read(["kind": .string("sql"), "sql": .string(sql), "parameters": .array(parameters)]))
+  }
+
+  // MARK: Status and unsent work
+
+  /// The client's sync state. A local snapshot, not a network probe.
+  public func syncState() async throws -> ClientSyncState {
+    let value = try await read(["kind": .string("status")])
+    guard case .object(let raw) = value else { throw mismatch(value, "a status object") }
+    return try ClientSyncState(raw: raw)
+  }
+
+  public func recordSyncState(_ model: String, identity: Record) async throws -> RecordSyncState {
+    let value = try await read([
+      "kind": .string("recordStatus"), "key": .object(["model": .string(model), "identity": .object(identity)]),
+    ])
+    guard case .object(let record) = value else { throw mismatch(value, "a record status") }
+    return try RecordSyncState(record: record)
+  }
+
+  /// The unresolved prerequisite tasks.
+  public func pendingTasks() async throws -> [PrerequisiteTask] {
+    try records(await read(["kind": .string("tasks")])).map(PrerequisiteTask.init(record:))
+  }
+
+  /// Settle a prerequisite task by its opaque key. `.pending` runs its handler again at once.
+  public func setReadiness(_ key: String, _ state: PrerequisiteTask.State) async throws {
+    _ = try await write(["kind": .string("readiness"), "key": .string(key), "state": .string(state.rawValue)])
+  }
+
+  // MARK: Plumbing
+
+  /// A local read: cancelling the caller stops the wait.
+  func read(_ command: Record) async throws -> JSONValue {
+    try await bridge.task(command, cancellable: true).value
+  }
+
+  /// A write: once submitted the caller gets its real outcome.
+  func write(_ command: Record, onValue: OnValue? = nil) async throws -> Answer {
+    try await bridge.task(command, cancellable: false, onValue: onValue)
+  }
+
+  func records(_ value: JSONValue) throws -> [Record] {
+    guard case .array(let rows) = value else { throw mismatch(value, "an array of records") }
+    return try rows.map { row in
+      guard case .object(let record) = row else { throw mismatch(row, "a record") }
+      return record
+    }
+  }
+}
+
+extension Client: ModelReading {
+  public func read(_ model: String, identity: Record) async throws -> Record? {
+    let value = try await read([
+      "kind": .string("read"), "key": .object(["model": .string(model), "identity": .object(identity)]),
+    ])
+    return try Record?(jsonValue: value)
+  }
+
+  public func query(_ model: String, _ query: Record) async throws -> [Record] {
+    try records(
+      await read(["kind": .string("querySpec"), "model": .string(model), "query": .object(query)]))
+  }
+
+  public func related(_ model: String, identity: Record, relation: String) async throws -> Record? {
+    let value = try await read([
+      "kind": .string("related"), "key": .object(["model": .string(model), "identity": .object(identity)]),
+      "relation": .string(relation),
+    ])
+    return try Record?(jsonValue: value)
+  }
+
+  public func referencing(
+    _ model: String, identity: Record, source: String, relation: String
+  ) async throws -> [Record] {
+    try records(
+      await read([
+        "kind": .string("referencing"), "key": .object(["model": .string(model), "identity": .object(identity)]),
+        "source": .string(source), "relation": .string(relation),
+      ]))
+  }
+}
+
+extension Client: MutationSubmitting {
+  /// Commits the Mutation's optimism and its queue entry locally, then returns.
+  ///
+  /// Sent as the runtime's `submitAction` task, which runs `submitMutation`
+  /// in a local transaction of its own: what the Dart client does through a
+  /// transaction callback, in one task.
+  public func submitMutation<Output: Sendable>(
+    _ name: String,
+    version: Int,
+    arguments: Record,
+    decode: @escaping @Sendable (JSONValue) throws -> Output
+  ) async throws -> Call<Output> {
+    let answer = try await write(
+      [
+        "kind": .string("submitAction"), "name": .string(name), "version": .int(version),
+        "args": .object(arguments),
+      ],
+      onValue: { bridge, value in
+        // Registered while the completion is dispatched: a `callCompleted`
+        // later in the same batch finds it.
+        guard let callId = value["callId"]?.stringValue else {
+          throw mismatch(value, "{callId, ordinal}")
+        }
+        let core = CallCore(id: callId, registry: bridge) { try decode($0) }
+        bridge.register(core)
+        return core
+      })
+    guard let core = answer.attachment as? CallCore else {
+      throw AxtonError(.invalidRecord, message: "submitAction answered no call")
+    }
+    return Call(core, bridge: bridge)
+  }
+}
+
+/// Something the client could not handle silently. Sync continues unless stated.
+public enum ClientReport: Sendable {
+  /// The backend's `admit` refused this client. The connection has stopped
+  /// and retries nothing; connect again to try again.
+  case admissionRefused(status: Int, body: JSONValue, message: String)
+  /// A queued Mutation no longer replays over newer server state. It stays queued.
+  case diverged(DivergedRecord)
+  /// A watched row did not decode. The watch keeps its last good rows.
+  case invalidRow(model: String, row: Record, error: any Error)
+  /// A lane failure or protocol violation. The runtime retries with backoff.
+  case failure(message: String)
+}
+
+public struct DivergedRecord: Sendable, Hashable {
+  public let model: String
+  public let identity: Record
+  public let code: String?
+  /// The queued Mutation whose replay failed.
+  public let ordinal: Int?
+  public let detail: JSONValue
+}

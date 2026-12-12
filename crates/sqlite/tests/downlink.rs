@@ -2466,3 +2466,116 @@ fn a_push_answered_after_a_generation_upgrade_is_acknowledged_through_the_sync_w
         );
     }
 }
+
+fn timer_millis(control: &mut axton_client::sync::Control) -> (String, u64) {
+    use axton_client::runtime::{Event, Operation};
+    control
+        .events()
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Effect {
+                effect_id,
+                operation: Operation::Timer { millis },
+            } => Some((effect_id, millis)),
+            _ => None,
+        })
+        .expect("a failure must schedule a retry timer")
+}
+fn fail_pull(control: &mut axton_client::sync::Control, pull: &str) {
+    use axton_client::runtime::{EffectError, EffectOutcome};
+    control
+        .receive(
+            pull,
+            EffectOutcome {
+                ok: false,
+                value: None,
+                error: Some(EffectError {
+                    message: "unavailable".into(),
+                    status: Some(503),
+                    refusal: None,
+                    retry: false,
+                }),
+            },
+            1,
+        )
+        .unwrap();
+}
+#[test]
+fn retry_backoff_grows_when_the_handshake_succeeds_but_the_pull_keeps_failing() {
+    use axton_client::{
+        runtime::EffectOutcome,
+        sync::{Control, StoreReport},
+    };
+    let d = tempfile::tempdir().unwrap();
+    let mut c = client(&d.path().join("db"));
+    c.initialize_stream(0, "1").unwrap();
+    let status = c.store_status().unwrap();
+    let mut control = Control::new(status.clone());
+    control.connect().unwrap();
+    let mut delays = vec![];
+    let mut handshake = handshake_effect(&mut control).unwrap();
+    for _ in 0..10 {
+        answer_handshake(&mut control, &handshake, &status.context, 5, "1");
+        control.jobs();
+        control
+            .report(StoreReport::Snapshot(status.clone()), 1)
+            .unwrap();
+        let (pull, _) = cursor_pull(&mut control);
+        fail_pull(&mut control, &pull);
+        let (timer, millis) = timer_millis(&mut control);
+        delays.push(millis);
+        control
+            .receive(
+                &timer,
+                EffectOutcome {
+                    ok: true,
+                    value: None,
+                    error: None,
+                },
+                1,
+            )
+            .unwrap();
+        handshake = handshake_effect(&mut control).unwrap();
+    }
+    // 250 ms * 2^failures, capped at 30 s.
+    assert_eq!(
+        delays,
+        [
+            500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000, 30000
+        ]
+    );
+    // One fully successful cycle (a pull that is answered) resets the backoff.
+    answer_handshake(&mut control, &handshake, &status.context, 5, "1");
+    control.jobs();
+    control
+        .report(StoreReport::Snapshot(status.clone()), 1)
+        .unwrap();
+    let (pull, request) = cursor_pull(&mut control);
+    let offer = plan(
+        status.context.clone(),
+        "p",
+        request.after,
+        request.through,
+        request.bootstrap,
+    );
+    control
+        .receive(
+            &pull,
+            EffectOutcome {
+                ok: true,
+                value: Some(serde_json::Value::String(
+                    serde_json::to_string(&wire::DeliveryResponse {
+                        header: offer.header.clone(),
+                        parts: offer.parts.clone(),
+                    })
+                    .unwrap(),
+                )),
+                error: None,
+            },
+            1,
+        )
+        .unwrap();
+    control.events();
+    control.network_error("later failure".into());
+    assert_eq!(timer_millis(&mut control).1, 500);
+}

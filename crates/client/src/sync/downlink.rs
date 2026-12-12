@@ -356,7 +356,8 @@ impl Control {
                 let response = wire::decode::<wire::HandshakeResponse>(body.as_bytes())?;
                 response.admit(&request)?;
                 self.delivery_head = self.delivery_head.max(response.head);
-                self.failures = 0;
+                // Not reset here: a handshake that succeeds before a failing
+                // request must not restart the backoff. Pull and push reset it.
                 self.jobs.push_back(StoreCommand::Initialize(response));
                 // Socket reception is live immediately, before Store SQL runs.
                 self.effect(
@@ -370,6 +371,7 @@ impl Control {
                 let response: wire::DeliveryResponse = serde_json::from_str(&body)?;
                 response.admit(&request, &self.context)?;
                 response.require_complete()?;
+                self.failures = 0;
                 self.delivery_head = self.delivery_head.max(response.header.observed_head);
                 let speculative =
                     request.bootstrap && request.after > self.status.bootstrap_cursor.unwrap_or(0);
@@ -398,6 +400,7 @@ impl Control {
                 {
                     return Err(invalid("Batch acknowledgement correlation mismatch"));
                 }
+                self.failures = 0;
                 // Settlement evidence arrives only through the Stream. Raising
                 // the head lets an idle socket's Store pull (C, syncCursor].
                 for result in &receipt.results {

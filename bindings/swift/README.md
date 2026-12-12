@@ -30,12 +30,12 @@ cd bindings/swift && swift test
 swift test --sanitize=thread   # the Swift side under Thread Sanitizer
 ```
 
-The tests run on macOS against the real Rust core through the XCFramework, not a fake:
+The tests run on macOS against the real Rust core through the XCFramework. Only `BridgeTests` plays the runtime with a scripted `Carrier`, for events the core cannot be made to emit on demand:
 
 | Target | What it covers |
 | --- | --- |
 | `AxtonMobileTests` | The C functions alone: open, a `status` task, close and detach; every returned string is freed. Fails after 20 seconds if an awaited event does not arrive |
-| `AxtonTests` | `JSONValue` and the value conversions; the `Axton` client: open, write, read back, close and reopen; the Store lock released before `close()` returns; release without `close()` in a loop (no deadlock, bridge and wake context freed); a drain storm from many concurrent callers dispatched in admission order; cancellation; `resetStore`; Calls settled by `callCompleted`; prerequisite handlers; the HTTP and timer effects against a local stub backend (`StubServer`, Network.framework) |
+| `AxtonTests` | `JSONValue` and the value conversions; the `Axton` client: open, write, read back, close and reopen; the Store lock released before `close()` returns; release without `close()` in a loop (no deadlock, bridge and wake context freed); a drain storm from many concurrent callers dispatched in admission order; cancellation; `resetStore`; Calls settled by `callCompleted`; prerequisite handlers; the HTTP and timer effects against a local stub backend (`StubServer`, Network.framework), including one handshake in 10 s while the `socket` effect is held; `Duration`, date and integer limits; per-event batch parsing, the `callback` answer and a timer due after close (`BridgeTests`) |
 
 `swift test` runs every test target in one process, and the Store lock directory is fixed once per process, so both targets configure the same one (`$TMPDIR/axton-swift-tests-<pid>/application`).
 

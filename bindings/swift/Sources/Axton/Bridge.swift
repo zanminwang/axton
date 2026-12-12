@@ -84,6 +84,9 @@ actor Bridge {
   private var routes: [String: Route] = [:]
   private var handlers: [String: EffectHandler]
   private var effects: [String: Task<Void, Never>] = [:]
+  /// Effects deliberately left unanswered until the runtime cancels them:
+  /// `socket`, until the live-sync unit (see `effect(_:)`).
+  private var held: Set<String> = []
   private var calls: [String: WeakCall] = [:]
   private var connection: (handle: Connection, transport: HTTPTransport)?
   private(set) var detached = false
@@ -262,6 +265,12 @@ actor Bridge {
     }
   }
 
+  /// The last handle of a Call was released: drop its registry entry, unless
+  /// a live Call holds the same id again.
+  func unregister(_ id: String) {
+    if let entry = calls[id], entry.core == nil { calls.removeValue(forKey: id) }
+  }
+
   /// Install a connection's handlers while its `connect` completion is
   /// dispatched, before the first lane effect.
   func install(_ handle: Connection, _ transport: HTTPTransport) {
@@ -285,24 +294,26 @@ actor Bridge {
   /// Drain until the batch is empty, dispatching every event in order.
   /// Synchronous, so never re-entrant: a wake during it is coalesced into the
   /// stream and drains again afterwards, finding nothing or what came after.
+  ///
+  /// Events parse one by one: an event that does not parse is reported and
+  /// skipped, and the rest of its batch is dispatched. A batch with no
+  /// parsable event ends this drain.
   func drain() {
     while !detached {
-      let text = carrier.drain(runtime)
-      let batch: [JSONValue]
-      do {
-        guard let events = try JSONValue.parse(text).arrayValue else {
-          throw AxtonError(.invalidRecord, message: "drained batch is not an array")
-        }
-        batch = events
-      } catch {
-        reports.yield(.failure(message: "undecodable event batch: \(error)"))
-        return
-      }
+      let batch = JSONValue.parseBatch(carrier.drain(runtime))
       if batch.isEmpty { return }
+      var dispatched = false
       for event in batch {
         if detached { return }
-        dispatch(event)
+        switch event {
+        case .success(let event):
+          dispatched = true
+          dispatch(event)
+        case .failure(let error):
+          reports.yield(.failure(message: "undecodable event: \(error)"))
+        }
       }
+      if !dispatched { return }
     }
   }
 
@@ -314,6 +325,7 @@ actor Bridge {
     case "cancelEffect":
       if let id = event["effectId"]?.stringValue {
         effects.removeValue(forKey: id)?.cancel()
+        held.remove(id)
       }
     case "callCompleted":
       if let id = event["callId"]?.stringValue, let outcome = event["outcome"] {
@@ -364,8 +376,18 @@ actor Bridge {
       ])
       return
     }
+    if kind == "socket" {
+      // Until the live-sync unit, no socket opens, and none fails: a failed
+      // socket makes the core handshake again, and a successful handshake
+      // resets its backoff, so the client would handshake every 500 ms.
+      // Unanswered, the core keeps catching up over HTTP, as it does while
+      // a socket connects, and cancels it with the connection.
+      held.insert(id)
+      return
+    }
     guard let handler = handlers[kind] else {
-      // Rule 5. `socket` and `refreshAuth` land here until their units.
+      // Rule 5. `refreshAuth` lands here until its unit: the core counts it
+      // as a failed request and backs off (250 ms doubling to 30 s).
       submitQuietly([
         "type": .string("effectResult"), "effectId": .string(id),
         "outcome": EffectOutcome.failure("unsupported effect").wire,
@@ -374,7 +396,7 @@ actor Bridge {
     }
     switch handler {
     case .timer:
-      let millis = max(0, operation["millis"]?.intValue ?? 0)
+      let millis = Self.timerMilliseconds(operation["millis"])
       effects[id] = Task.detached { [weak self] in
         // `ContinuousClock` keeps counting while the app is suspended, so an
         // overdue timer fires as soon as the process runs again.
@@ -409,6 +431,17 @@ actor Bridge {
         if Task.isCancelled { return }
         await self?.finish(id, outcome)
       }
+    }
+  }
+
+  /// A timer's `millis`, a `u64`: one beyond `Int.max` parses as `.double`
+  /// and waits `Int.max` ms rather than firing at once. `.milliseconds(Int.max)`
+  /// does not trap: `Duration` counts in 128 bits.
+  static func timerMilliseconds(_ value: JSONValue?) -> Int {
+    switch value {
+    case .int(let millis): max(0, millis)
+    case .double(let millis): millis >= Double(Int.max) ? Int.max : millis > 0 ? Int(millis) : 0
+    default: 0
     }
   }
 
@@ -450,6 +483,7 @@ actor Bridge {
     carrier.detach(runtime)
     for task in effects.values { task.cancel() }
     effects.removeAll()
+    held.removeAll()
     if let current = connection {
       current.handle.markStopped()
       uninstall(current.handle)
@@ -470,6 +504,8 @@ actor Bridge {
   // MARK: Test seams
 
   func startLog() { log = ([], []) }
+  var heldEffects: Int { held.count }
+  var registeredCalls: Int { calls.count }
   func takeLog() -> (submitted: [String], completed: [String]) {
     defer { log = nil }
     return log ?? ([], [])

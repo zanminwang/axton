@@ -361,7 +361,7 @@ extension Client: MutationSubmitting {
         guard let callId = value["callId"]?.stringValue else {
           throw mismatch(value, "{callId, ordinal}")
         }
-        let core = CallCore(id: callId) { try decode($0) }
+        let core = CallCore(id: callId, registry: bridge) { try decode($0) }
         bridge.register(core)
         return core
       })

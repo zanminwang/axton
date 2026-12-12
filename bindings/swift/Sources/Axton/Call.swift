@@ -38,11 +38,13 @@ public final class Call<Output: Sendable>: Sendable {
 
 /// The untyped state of one Call, shared by its handle and the bridge's
 /// registry. The registry holds it weakly: a Call nobody holds is still sent,
-/// and its outcome reaches nobody.
+/// and its outcome reaches nobody. Releasing the last handle removes the
+/// registry entry.
 final class CallCore: Sendable {
   let id: String
   private let decode: @Sendable (JSONValue) throws -> any Sendable
   private let state = Mutex(State())
+  private let registry: WeakReference<Bridge>
 
   private struct State {
     var outcome: Result<any Sendable, any Error>?
@@ -52,9 +54,18 @@ final class CallCore: Sendable {
     var asked = false
   }
 
-  init(id: String, decode: @escaping @Sendable (JSONValue) throws -> any Sendable) {
+  init(
+    id: String, registry: Bridge?, decode: @escaping @Sendable (JSONValue) throws -> any Sendable
+  ) {
     self.id = id
     self.decode = decode
+    self.registry = WeakReference(registry)
+  }
+
+  deinit {
+    guard registry.value != nil else { return }
+    let id = id
+    Task { [registry] in await registry.value?.unregister(id) }
   }
 
   var status: CallStatus { state.withLock { $0.status } }

@@ -238,23 +238,62 @@ func expectCallError<T>(
     await client.close()
   }
 
-  @Test func cancellingAReadStopsTheWaitAndNothingElse() async throws {
+  /// The release-vs-wake race: each client is released while answers to
+  /// reads its callers abandoned are still arriving, so wakes and drains run
+  /// against a bridge that is going away. 1,000 rounds.
+  @Test func releaseRacingWakesOfCancelledReadsNeitherDeadlocksNorLeaks() async throws {
+    let directory = try TemporaryDirectory()
+    defer { directory.remove() }
+    var released: [(WeakReference<Bridge>, WeakReference<WakeBox>)] = []
+    for round in 0..<1000 {
+      var client: Client? = try await openWhenReleased(directory.file("store-\(round % 8).db"))
+      let bridge = client!.bridge
+      released.append((WeakReference(bridge), bridge.wakeBox))
+      let reads = (0..<4).map { _ in
+        Task { [bridge] in
+          try await bridge.task(
+            ["kind": .string("sql"), "sql": .string(#"SELECT count(*) AS n FROM "Entry""#),
+             "parameters": .array([])],
+            cancellable: true)
+        }
+      }
+      for read in reads { read.cancel() }
+      client = nil
+      for read in reads { _ = try? await read.value }
+    }
+    let all = released
+    try await eventually(30, "every released bridge and wake box freed") {
+      all.allSatisfy { $0.0.value == nil && $0.1.value == nil }
+    }
+  }
+
+  /// `open` is not interrupted, but a cancelled caller does not get the
+  /// client: it is closed and the file released before `open` throws.
+  @Test func cancellingOpenThrowsCancellationAndReleasesTheFile() async throws {
+    let directory = try TemporaryDirectory()
+    defer { directory.remove() }
+    let file = directory.file()
+    let opening = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return try await Client.open(at: file, schema: entrySchema, stream: "User:a")
+    }
+    await #expect(throws: CancellationError.self) { _ = try await opening.value }
+    // Released before `open` threw: no wait for a closing runtime.
+    let client = try await Client.open(at: file, schema: entrySchema, stream: "User:a")
+    await client.close()
+  }
+
+  /// The registry holds Calls weakly, and a released Call's entry goes.
+  @Test func releasingACallRemovesItsRegistryEntry() async throws {
     let directory = try TemporaryDirectory()
     defer { directory.remove() }
     let client = try await Client.open(at: directory.file(), schema: entrySchema, stream: "User:a")
-    let reads = (0..<50).map { _ in
-      Task { try await client.readSQL(#"SELECT count(*) AS n FROM "Entry""#) }
+    let kept = try await client.put(Entry(id: "kept", text: "t"))
+    for index in 0..<50 { _ = try await client.put(Entry(id: "e\(index)", text: "t")) }
+    try await eventually(5, "released Calls unregistered") {
+      await client.bridge.registeredCalls == 1
     }
-    for read in reads { read.cancel() }
-    for read in reads {
-      do {
-        _ = try await read.value
-      } catch is CancellationError {
-      }
-    }
-    // The bridge still works; every abandoned answer was dropped.
-    _ = try await client.put(Entry(id: "e", text: "t"))
-    #expect(try await client.read("Entry", identity: ["id": .string("e")]) != nil)
+    #expect(kept.status == .pending)
     await client.close()
   }
 

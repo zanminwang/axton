@@ -120,4 +120,84 @@ import Testing
     #expect(millis(.nanoseconds(1_500_001)) == 2)
     #expect(millis(.seconds(10_000_000)) == 2_147_483_647)
   }
+
+  /// No `Duration` traps: the seconds are bounded before they are multiplied.
+  @Test func directTimeoutIsClampedAtItsLimitsWithoutTrapping() {
+    let limit = 2_147_483_647
+    #expect(ConnectionConfiguration.wireMilliseconds(.seconds(Int64.max)) == limit)
+    #expect(ConnectionConfiguration.wireMilliseconds(.seconds(2_147_484)) == limit)
+    #expect(ConnectionConfiguration.wireMilliseconds(.seconds(2_147_483)) == 2_147_483_000)
+    #expect(
+      ConnectionConfiguration.wireMilliseconds(.seconds(2_147_483) + .nanoseconds(1))
+        == 2_147_483_001)
+    #expect(ConnectionConfiguration.wireMilliseconds(.milliseconds(limit)) == limit)
+    // Beyond `Int64.max` seconds, where `Duration.components` itself traps.
+    #expect(ConnectionConfiguration.wireMilliseconds(.seconds(Int64.max) * 2) == limit)
+    #expect(ConnectionConfiguration.wireMilliseconds(.seconds(Int64.min) * 2) == 1)
+    #expect(ConnectionConfiguration.wireMilliseconds(.seconds(Int64.min)) == 1)
+    #expect(ConnectionConfiguration.wireMilliseconds(.nanoseconds(-1)) == 1)
+    #expect(ConnectionConfiguration.wireMilliseconds(.zero) == 1)
+  }
+
+  /// A timer's `millis` is a `u64`; past `Int.max` it parses as `.double`.
+  @Test func timerMillisecondsCoverTheWholeU64Range() throws {
+    #expect(Bridge.timerMilliseconds(.int(250)) == 250)
+    #expect(Bridge.timerMilliseconds(.int(-5)) == 0)
+    #expect(Bridge.timerMilliseconds(try JSONValue.parse("18446744073709551615")) == Int.max)
+    #expect(Bridge.timerMilliseconds(.double(-1e300)) == 0)
+    #expect(Bridge.timerMilliseconds(.double(1e300)) == Int.max)
+    #expect(Bridge.timerMilliseconds(nil) == 0)
+    // And the longest wait neither traps nor fires.
+    _ = Duration.milliseconds(Int.max)
+  }
+
+  /// As Dart's `jsonDecode`: an integer outside `Int` parses as `.double`,
+  /// so an `Int` field holding one fails to decode instead of rounding.
+  @Test func integersBeyondIntParseAsDoublesAndFailAsInts() throws {
+    #expect(try JSONValue.parse("9223372036854775807") == .int(Int.max))
+    #expect(try JSONValue.parse("-9223372036854775808") == .int(Int.min))
+    #expect(try JSONValue.parse("9223372036854775808") == .double(9_223_372_036_854_775_808))
+    #expect(try JSONValue.parse("-9223372036854775809") == .double(-9_223_372_036_854_775_808))
+    let record = try JSONValue.parse(#"{"count":18446744073709551615}"#)
+    do {
+      _ = try Int(jsonValue: record["count"]!)
+      Issue.record("decoded an Int beyond Int.max")
+    } catch let error as AxtonError {
+      #expect(error.code == .invalidRecord)
+    }
+  }
+
+  /// Dates outside what the four-digit wire form can write are clamped to its
+  /// ends, never trapping, and NaN becomes the lower end.
+  @Test func datesBeyondTheWireRangeAreClampedNotTrapped() throws {
+    let latest = JSONValue.string("9999-12-31T23:59:59.999Z")
+    let earliest = JSONValue.string("0000-01-01T00:00:00.000Z")
+    #expect(Date(timeIntervalSince1970: 1e300).jsonValue == latest)
+    #expect(Date(timeIntervalSince1970: -1e300).jsonValue == earliest)
+    #expect(Date(timeIntervalSince1970: .infinity).jsonValue == latest)
+    #expect(Date(timeIntervalSince1970: .nan).jsonValue == earliest)
+    #expect(Date.distantFuture.jsonValue == .string("4001-01-01T00:00:00.000Z"))
+    #expect(try Date(jsonValue: latest) == Date(timeIntervalSince1970: 253_402_300_799.999).axtonPrecision)
+  }
+
+  /// A drained batch parses event by event.
+  @Test func aBatchParsesEachEventOnItsOwn() throws {
+    func shape(_ text: String) -> [String] {
+      JSONValue.parseBatch(text).map {
+        switch $0 {
+        case .success(let value): (try? value.encoded()) ?? "?"
+        case .failure: "error"
+        }
+      }
+    }
+    #expect(shape("[]") == [])
+    #expect(shape(" [ ] ") == [])
+    #expect(
+      shape(#"[{"a":1}, {"b":tru}, {"c":"x,]\"}"}, [1e], 2]"#)
+        == [#"{"a":1}"#, "error", #"{"c":"x,]\"}"}"#, "error", "2"])
+    #expect(shape(#"[{"a":1},{"b":"open"#) == [#"{"a":1}"#, "error"])
+    #expect(shape(#"[{"a":1}] x"#) == [#"{"a":1}"#, "error"])
+    #expect(shape(#"{"a":1}"#) == ["error"])
+    #expect(shape("") == ["error"])
+  }
 }

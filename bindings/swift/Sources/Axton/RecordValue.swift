@@ -166,8 +166,18 @@ extension Date {
 /// directions go through the same integer, so a value read back equals the
 /// written value's `axtonPrecision` exactly.
 enum AxtonDate {
+  /// 0000-01-01T00:00:00.000Z and 9999-12-31T23:59:59.999Z: the instants the
+  /// four-digit wire form can write.
+  static let range: ClosedRange<Int64> = -62_167_219_200_000...253_402_300_799_999
+
+  /// A date outside `range` (`Date.distantFuture` is inside) is clamped to
+  /// its nearest end, so converting never traps; NaN, which `Date` can hold,
+  /// becomes the lower end.
   static func milliseconds(_ date: Date) -> Int64 {
-    Int64((date.timeIntervalSince1970 * 1000).rounded(.down))
+    let millis = (date.timeIntervalSince1970 * 1000).rounded(.down)
+    guard millis >= Double(range.lowerBound) else { return range.lowerBound }
+    guard millis <= Double(range.upperBound) else { return range.upperBound }
+    return Int64(millis)
   }
 
   static func date(_ milliseconds: Int64) -> Date {

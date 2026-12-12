@@ -40,11 +40,21 @@ public struct ConnectionConfiguration: Sendable {
   }
 
   /// `directTimeout` as the wire's whole milliseconds, rounded up, within
-  /// 1...2147483647.
+  /// 1...2147483647. The bounds are compared before anything is converted:
+  /// `seconds * 1000` traps past `Int64.max / 1000`, and `components` itself
+  /// traps for a `Duration` beyond `Int64.max` seconds.
   var directTimeoutMilliseconds: Int {
-    let (seconds, attoseconds) = directTimeout.components
+    Self.wireMilliseconds(directTimeout)
+  }
+
+  static func wireMilliseconds(_ duration: Duration) -> Int {
+    let limit = 2_147_483_647
+    guard duration < .milliseconds(limit) else { return limit }
+    guard duration > .zero else { return 1 }
+    let (seconds, attoseconds) = duration.components
+    // 0 <= seconds < 2147484 and 0 <= attoseconds < 10^18 here.
     let millis = seconds * 1000 + (attoseconds + 999_999_999_999_999) / 1_000_000_000_000_000
-    return Int(min(max(millis, 1), 2_147_483_647))
+    return Int(max(millis, 1))
   }
 }
 

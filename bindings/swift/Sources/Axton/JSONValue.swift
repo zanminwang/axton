@@ -2,7 +2,9 @@ import Foundation
 
 /// One JSON value as it crosses the Rust boundary. The runtime's parser keeps
 /// booleans, integers and other numbers apart: `true` is never `.int(1)`.
-/// (`JSONSerialization` returns `NSNumber` for all three.)
+/// (`JSONSerialization` returns `NSNumber` for all three.) An integer beyond
+/// `Int`'s range parses as `.double`, as in the Dart client, so it is
+/// rounded; reading it as an `Int` field throws `.invalidRecord`.
 public enum JSONValue: Sendable, Hashable {
   case null
   case bool(Bool)
@@ -29,6 +31,14 @@ extension JSONValue {
   static func parse(_ text: String) throws -> JSONValue {
     var parser = JSONText.Parser(Array(text.utf8))
     return try parser.document()
+  }
+
+  /// Parse a drained batch, a JSON array, element by element: an element that
+  /// does not parse is one failure and the elements after it still parse. A
+  /// broken array ends the list with its failure; an empty batch is `[]`.
+  static func parseBatch(_ text: String) -> [Result<JSONValue, any Error>] {
+    var parser = JSONText.Parser(Array(text.utf8))
+    return parser.batch()
   }
 
   var objectValue: Record? {
@@ -131,6 +141,78 @@ enum JSONText {
       skipWhitespace()
       guard index == bytes.count else { throw failure("trailing characters") }
       return value
+    }
+
+    mutating func batch() -> [Result<JSONValue, any Error>] {
+      var elements: [Result<JSONValue, any Error>] = []
+      skipWhitespace()
+      guard index < bytes.count, bytes[index] == UInt8(ascii: "[") else {
+        return [.failure(failure("a batch is an array"))]
+      }
+      index += 1
+      skipWhitespace()
+      if index < bytes.count, bytes[index] == UInt8(ascii: "]") {
+        index += 1
+      } else {
+        while true {
+          skipWhitespace()
+          let start = index
+          do {
+            elements.append(.success(try value(depth: 1)))
+          } catch {
+            elements.append(.failure(error))
+            index = start
+            guard skipElement() else { return elements }
+          }
+          skipWhitespace()
+          guard index < bytes.count else {
+            elements.append(.failure(failure("unexpected end")))
+            return elements
+          }
+          if bytes[index] == UInt8(ascii: ",") {
+            index += 1
+          } else if bytes[index] == UInt8(ascii: "]") {
+            index += 1
+            break
+          } else {
+            elements.append(.failure(failure("expected ',' or ']'")))
+            return elements
+          }
+        }
+      }
+      skipWhitespace()
+      if index != bytes.count { elements.append(.failure(failure("trailing characters"))) }
+      return elements
+    }
+
+    /// Move past one array element whatever it holds, to the `,` or `]` that
+    /// ends it. False when the text ends first.
+    private mutating func skipElement() -> Bool {
+      var depth = 0
+      var quoted = false
+      while index < bytes.count {
+        let byte = bytes[index]
+        if quoted {
+          if byte == UInt8(ascii: "\\") {
+            index += 2
+            continue
+          }
+          if byte == UInt8(ascii: "\"") { quoted = false }
+        } else {
+          switch byte {
+          case UInt8(ascii: "\""): quoted = true
+          case UInt8(ascii: "["), UInt8(ascii: "{"): depth += 1
+          case UInt8(ascii: "]"), UInt8(ascii: "}"):
+            if depth == 0 { return true }
+            depth -= 1
+          case UInt8(ascii: ","):
+            if depth == 0 { return true }
+          default: break
+          }
+        }
+        index += 1
+      }
+      return false
     }
 
     private func failure(_ what: String) -> AxtonError {
@@ -245,6 +327,9 @@ enum JSONText {
       }
       guard index > start else { throw failure("unexpected character") }
       let text = String(decoding: bytes[start..<index], as: UTF8.self)
+      // An integer outside `Int` becomes `.double`, as Dart's `jsonDecode`
+      // does; an `Int` field then fails to decode (`.invalidRecord`) rather
+      // than holding a rounded value.
       if integral, let int = Int(text) { return .int(int) }
       guard let double = Double(text), double.isFinite else { throw failure("invalid number") }
       return .double(double)

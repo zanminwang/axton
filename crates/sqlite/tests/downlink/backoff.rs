@@ -1,9 +1,9 @@
 //! Retry backoff (AXTON-33) against a fake server that speaks the real socket
 //! protocol: every socket gets the handshake acknowledgement frame first, then
 //! the page drained from the negotiated head, empty unless commits landed
-//! (`Subscriptions::open` in `crates/server/src/live.rs`). Like the Dart and
-//! TypeScript bindings, the fake never sends `opened` and by default reports
-//! the end of a socket, a normal close included, as a failed result.
+//! (`Subscriptions::open` in `crates/server/src/live.rs`). By default the fake
+//! behaves like the Dart and TypeScript bindings: it never sends `opened` and
+//! reports the end of a socket, a normal close included, as a failed result.
 use super::{change, plan};
 use axton_client::{
     Client, Schema,
@@ -42,6 +42,9 @@ struct Server {
     socket: String,
     /// The queued Mutation's id, when the client has one to push.
     mutation: Option<u64>,
+    /// Socket events like the Dart and TypeScript bindings (no `opened`, every
+    /// end a failed result); otherwise `opened` and the `closed` event.
+    binding: bool,
 }
 
 impl Server {
@@ -93,6 +96,7 @@ impl Server {
             retry: None,
             socket: String::new(),
             mutation,
+            binding: true,
         };
         server.collect();
         server
@@ -215,6 +219,10 @@ impl Server {
     /// The socket connects and the server admits it: the acknowledgement
     /// frame, then the page drained from the head (nothing new).
     fn socket_admitted(&mut self) {
+        if !self.binding {
+            let socket = self.socket.clone();
+            self.answer(&socket, json!({"event": "opened"}));
+        }
         self.frame(self.handshake_response());
         let drain = wire::freeze_delivery(
             self.context.clone(),
@@ -275,6 +283,11 @@ impl Server {
             Failed => self.fail(&socket, "live disconnected: 1001"),
             Closed => self.answer(&socket, json!({"event": "closed"})),
         }
+    }
+
+    /// The socket ends the way this client's binding reports it.
+    fn end(&mut self) {
+        self.end_socket(if self.binding { Failed } else { Closed });
     }
 
     fn wait(&mut self, millis: u64) {
@@ -366,6 +379,13 @@ impl Server {
         millis
     }
 
+    /// An admitted socket ends `after` milliseconds later.
+    fn socket_ends_after_admitted(&mut self, after: u64) -> u64 {
+        self.wait(after);
+        self.end();
+        self.retry()
+    }
+
     /// One reconnect cycle in which the socket is admitted and then ends
     /// `after` milliseconds later.
     fn admitted_socket(&mut self, after: u64, end: End) -> u64 {
@@ -381,45 +401,6 @@ fn server(head: u64) -> (tempfile::TempDir, Server) {
     let directory = tempfile::tempdir().unwrap();
     let server = Server::new(&directory.path().join("db"), head, false);
     (directory, server)
-}
-
-#[test]
-fn a_pull_that_keeps_failing_behind_a_healthy_socket_backs_off() {
-    // The handshake and the socket's acknowledgement succeed every time.
-    let (_directory, mut server) = server(5);
-    let delays: Vec<_> = (0..8)
-        .map(|_| {
-            server.handshake_ok();
-            server.socket_admitted();
-            server.fail_pull();
-            server.retry()
-        })
-        .collect();
-    assert_eq!(delays, GROWING);
-}
-
-#[test]
-fn a_socket_dropped_right_after_its_acknowledgement_backs_off() {
-    let (_directory, mut server) = server(0);
-    let delays: Vec<_> = [
-        Failed, Closed, Failed, Closed, Failed, Closed, Failed, Closed,
-    ]
-    .into_iter()
-    .map(|end| server.admitted_socket(100, end))
-    .collect();
-    assert_eq!(delays, GROWING);
-}
-
-#[test]
-fn an_idle_socket_the_server_closes_after_the_minimum_reconnects_at_the_base_delay() {
-    let (_directory, mut server) = server(0);
-    let delays: Vec<_> = [
-        Failed, Closed, Failed, Closed, Failed, Closed, Failed, Closed,
-    ]
-    .into_iter()
-    .map(|end| server.admitted_socket(5_000, end))
-    .collect();
-    assert_eq!(delays, [500; 8]);
 }
 
 #[test]
@@ -497,71 +478,269 @@ fn a_push_acknowledgement_resets_the_backoff() {
     assert_eq!(server.retry(), 500);
 }
 
-#[test]
-fn every_failure_kind_shares_one_counter_whatever_succeeds_in_between() {
-    // Each cycle something succeeds (a handshake, an acknowledgement frame,
-    // the drained page, a socket that stays up) but no work does.
-    let (_directory, mut server) = server(5);
-    let mut delays = vec![];
-    for cycle in 0..12 {
-        match cycle % 4 {
-            0 => server.handshake_fails(),
-            1 => {
-                server.handshake_ok();
-                server.socket_admitted();
-                server.fail_pull();
-            }
-            2 => {
-                server.handshake_ok();
-                server.socket_admitted();
-                server.wait(100);
-                server.end_socket(Closed);
-            }
-            _ => {
-                // The socket never connects; it times out after a minute.
-                server.handshake_ok();
-                server.wait(60_000);
-                server.end_socket(Failed);
-            }
-        }
-        delays.push(server.retry());
+impl Server {
+    /// `n` failed handshakes in a row.
+    fn outage(&mut self, n: usize) -> Vec<u64> {
+        (0..n)
+            .map(|_| {
+                self.handshake_fails();
+                self.retry()
+            })
+            .collect()
     }
-    assert_eq!(
-        delays,
-        [
-            500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000, 30000, 30000, 30000
-        ]
-    );
+
+    /// Admitted socket, then the pull sent with the reconnect fails `after`
+    /// milliseconds later.
+    fn pull_fails_after(&mut self, after: u64) -> u64 {
+        self.handshake_ok();
+        self.socket_admitted();
+        self.wait(after);
+        self.fail_pull();
+        self.retry()
+    }
+
+    /// Admitted socket that ends `after` milliseconds later.
+    fn socket_ends_after(&mut self, after: u64) -> u64 {
+        self.handshake_ok();
+        self.socket_admitted();
+        self.wait(after);
+        self.end();
+        self.retry()
+    }
+
+    /// A local write: the client freezes and pushes it.
+    fn local_write(&mut self) {
+        let call = self
+            .runtime
+            .client()
+            .transaction(|tx| {
+                tx.submit_mutation(
+                    "Write",
+                    1,
+                    json!({"entry": {"id": "e", "text": "e", "note": null}}),
+                )
+            })
+            .unwrap();
+        self.mutation = Some(call.ordinal);
+        self.control.wake();
+        self.run_store();
+    }
 }
 
+/// `n` delays of a counter that only climbs: 500 ms doubling to the 30 s cap.
+fn climbing(n: usize) -> Vec<u64> {
+    (1..=n as u32)
+        .map(|failures| (250u64 << failures.min(7)).min(30000))
+        .collect()
+}
+
+const HOUR: u64 = 3_600_000;
+
+/// The scenario matrix of the PR: each row is a history, then the event under
+/// test; the value is every retry delay the client chose, in order.
 #[test]
-fn a_long_healthy_socket_restarts_the_backoff_for_the_next_failure() {
-    // An outage leaves the counter at the cap; the client then recovers and
-    // its socket stays up idle for an hour without ending.
-    let (_directory, mut server) = server(0);
-    for _ in 0..8 {
-        server.handshake_fails();
-        server.retry();
+fn retry_delay_scenario_matrix() {
+    type Run = fn(&mut Server) -> Vec<u64>;
+    let fresh_failure: Run = |s| vec![s.pull_fails_after(0)];
+    let fast_failures: Run = |s| s.outage(8);
+    let slow_failures: Run = |s| {
+        [
+            10_000, 30_000, 60_000, 10_000, 30_000, 60_000, 10_000, 30_000,
+        ]
+        .into_iter()
+        .map(|after| s.pull_fails_after(after))
+        .collect()
+    };
+    let pull_fails_for_minutes: Run = |s| (0..12).map(|_| s.pull_fails_after(0)).collect();
+    let dropped_after_ack: Run = |s| (0..8).map(|_| s.socket_ends_after(100)).collect();
+    let never_acknowledged: Run = |s| {
+        (0..8)
+            .map(|_| {
+                s.handshake_ok();
+                s.wait(60_000);
+                s.end();
+                s.retry()
+            })
+            .collect()
+    };
+    let recovered_idle_then_failure: Run = |s| {
+        let mut delays = s.outage(8);
+        s.handshake_ok();
+        s.socket_admitted();
+        s.wait(HOUR);
+        s.local_write();
+        let (push, _) = s.take_http(HttpRoute::Push);
+        s.fail(&push, "push unavailable");
+        delays.push(s.retry());
+        delays
+    };
+    let recovered_success_then_failure: Run = |s| {
+        let mut delays: Vec<_> = (0..8).map(|_| s.pull_fails_after(0)).collect();
+        s.handshake_ok();
+        s.socket_admitted();
+        s.answer_pull();
+        delays.push(s.socket_ends_after_admitted(100));
+        delays
+    };
+    let idle_normal_closes: Run = |s| (0..6).map(|_| s.socket_ends_after(10 * 60_000)).collect();
+    let clock_stepped_back: Run = |s| {
+        s.wait(HOUR);
+        let mut delays = s.outage(3);
+        s.handshake_ok();
+        s.socket_admitted();
+        // A wall clock corrected back by a minute.
+        s.clock -= 60_000;
+        s.end();
+        delays.push(s.retry());
+        delays
+    };
+    let suspended_socket_dies: Run = |s| {
+        let mut delays = s.outage(3);
+        delays.push(s.socket_ends_after(HOUR));
+        delays
+    };
+    let suspended_request_dies: Run = |s| {
+        let mut delays = s.outage(3);
+        delays.push(s.pull_fails_after(HOUR));
+        delays
+    };
+    let kinds_alternate: Run = |s| {
+        (0..12)
+            .map(|cycle| match cycle % 4 {
+                0 => s.outage(1)[0],
+                1 => s.pull_fails_after(0),
+                2 => s.socket_ends_after(100),
+                _ => {
+                    s.handshake_ok();
+                    s.wait(60_000);
+                    s.end();
+                    s.retry()
+                }
+            })
+            .collect()
+    };
+    let with = |mut delays: Vec<u64>, last: u64| {
+        delays.push(last);
+        delays
+    };
+    // (row, server head, binding-style socket events, run, expected delays)
+    let rows: Vec<(&str, u64, bool, Run, Vec<u64>)> = vec![
+        ("1 fresh failure", 5, true, fresh_failure, vec![500]),
+        (
+            "2 repeated fast failures",
+            0,
+            true,
+            fast_failures,
+            climbing(8),
+        ),
+        (
+            "3 repeated slow failures",
+            5,
+            true,
+            slow_failures,
+            climbing(8),
+        ),
+        (
+            "4 healthy socket, pull fails for minutes",
+            5,
+            true,
+            pull_fails_for_minutes,
+            climbing(12),
+        ),
+        (
+            "5 socket dropped right after its ack",
+            0,
+            true,
+            dropped_after_ack,
+            climbing(8),
+        ),
+        (
+            "5b socket never acknowledged, times out",
+            0,
+            true,
+            never_acknowledged,
+            climbing(8),
+        ),
+        (
+            "6 outage, recovered, idle 1 h, one failure",
+            0,
+            true,
+            recovered_idle_then_failure,
+            with(climbing(8), 500),
+        ),
+        (
+            "7 outage, recovered, real success, next failure",
+            5,
+            true,
+            recovered_success_then_failure,
+            with(climbing(8), 500),
+        ),
+        (
+            "8 idle, normal 10-minute closes",
+            0,
+            true,
+            idle_normal_closes,
+            vec![500; 6],
+        ),
+        (
+            "9/2 opened + closed events",
+            0,
+            false,
+            fast_failures,
+            climbing(8),
+        ),
+        (
+            "9/6 opened + closed events",
+            0,
+            false,
+            recovered_idle_then_failure,
+            with(climbing(8), 500),
+        ),
+        (
+            "9/8 opened + closed events",
+            0,
+            false,
+            idle_normal_closes,
+            vec![500; 6],
+        ),
+        (
+            "10a clock stepped back",
+            0,
+            true,
+            clock_stepped_back,
+            climbing(4),
+        ),
+        (
+            "10b suspended 1 h, socket dies",
+            0,
+            true,
+            suspended_socket_dies,
+            vec![500, 1000, 2000, 500],
+        ),
+        (
+            "10c suspended 1 h, request in flight dies",
+            5,
+            true,
+            suspended_request_dies,
+            climbing(4),
+        ),
+        (
+            "11 failure kinds alternate",
+            5,
+            true,
+            kinds_alternate,
+            climbing(12),
+        ),
+    ];
+    let mut wrong = vec![];
+    for (row, head, binding, run, expected) in rows {
+        let directory = tempfile::tempdir().unwrap();
+        let mut server = Server::new(&directory.path().join("db"), head, false);
+        server.binding = binding;
+        let delays = run(&mut server);
+        if delays != expected {
+            wrong.push(format!("{row}: {delays:?}, expected {expected:?}"));
+        }
     }
-    server.handshake_ok();
-    server.socket_admitted();
-    server.wait(3_600_000);
-    // A local write; its push fails once.
-    let call = server
-        .runtime
-        .client()
-        .transaction(|tx| {
-            tx.submit_mutation(
-                "Write",
-                1,
-                json!({"entry": {"id": "e", "text": "e", "note": null}}),
-            )
-        })
-        .unwrap();
-    server.mutation = Some(call.ordinal);
-    server.control.wake();
-    server.run_store();
-    let (push, _) = server.take_http(HttpRoute::Push);
-    server.fail(&push, "push unavailable");
-    assert_eq!(server.retry(), 500);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

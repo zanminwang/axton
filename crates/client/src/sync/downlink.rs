@@ -21,7 +21,9 @@ enum Flight {
 /// A socket that stayed up this long after the server's acknowledgement
 /// frame, with no failure pending, proved the connection healthy. Long enough
 /// that a server which acknowledges and then drops keeps backing off; short
-/// against real idle timeouts (minutes).
+/// against real idle timeouts (minutes). A request failure counts only if the
+/// request was sent this long after the acknowledgement: the pull and push a
+/// reconnect sends at once must keep backing off however slowly they fail.
 const HEALTHY_SOCKET_MS: u64 = 5_000;
 pub struct Control {
     context: wire::RequestContext,
@@ -47,14 +49,18 @@ pub struct Control {
     /// delay. Every failure kind counts here, and only work that succeeded
     /// end to end resets it: a pull response, a push acknowledgement, a socket
     /// delivery that advances the committed cursor, or a socket that stayed
-    /// healthy for `HEALTHY_SOCKET_MS`. The handshake and the socket's
-    /// acknowledgement frame are neutral: they succeed on every reconnect.
+    /// healthy for `HEALTHY_SOCKET_MS` before it ended or before the failed
+    /// request was sent. The handshake and the socket's acknowledgement frame
+    /// are neutral: they succeed on every reconnect.
     failures: u32,
     /// When the current socket's acknowledgement frame arrived. A failure
     /// sets the retry timer, whose handshake clears it.
     socket_acked_at: Option<u64>,
-    /// The latest `now` passed to `receive` or `report`.
+    /// The latest `now` passed to `receive` or `report`. Every request is sent
+    /// from inside one of them, so it is the send time.
     clock: u64,
+    /// When each effect in flight was issued.
+    sent: BTreeMap<String, u64>,
     epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     refresh_auth: bool,
     refreshing: bool,
@@ -88,6 +94,7 @@ impl Control {
             failures: 0,
             socket_acked_at: None,
             clock: 0,
+            sent: BTreeMap::new(),
             epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             refresh_auth: false,
             refreshing: false,
@@ -106,6 +113,8 @@ impl Control {
         self.issued += 1;
         let id = format!("control:{}", self.issued);
         self.flights.insert(id.clone(), flight);
+        self.sent.retain(|id, _| self.flights.contains_key(id));
+        self.sent.insert(id.clone(), self.clock);
         self.events.push(Event::Effect {
             effect_id: id,
             operation,
@@ -261,6 +270,13 @@ impl Control {
                 self.refresh_waiters.clear();
             }
             self.flights.remove(id);
+            // A socket is judged when it ends, a request by when it was sent.
+            let evidence = if matches!(flight, Flight::Socket) {
+                Some(now)
+            } else {
+                self.sent.get(id).copied()
+            };
+            self.reset_if_healthy(evidence);
             let (message, status) = outcome
                 .error
                 .map_or(("network failed".into(), None), |e| (e.message, e.status));
@@ -299,6 +315,7 @@ impl Control {
                             .all(|index| plan.complete(index))
                     });
                     self.schedule(now)?;
+                    self.reset_if_healthy(Some(now));
                     self.retry("socket closed or overflow".into());
                 }
                 SocketEvent::Message { body } => {
@@ -311,7 +328,7 @@ impl Control {
                             stream: self.context.stream.clone(),
                         })?;
                         // Sent first on every socket: neutral, but it starts
-                        // the health window `retry_status` measures.
+                        // the health window `reset_if_healthy` measures.
                         self.socket_acked_at.get_or_insert(now);
                         self.delivery_head = self.delivery_head.max(ack.head);
                         // The socket handshake reports the generation too; one
@@ -462,6 +479,20 @@ impl Control {
             _ => Ok(()),
         }
     }
+    /// Before a failure counts: if the current socket had been acknowledged
+    /// `HEALTHY_SOCKET_MS` before `at` (the socket's end, or the failed
+    /// request's send time) with no failure since, the connection was proven
+    /// healthy however old the counter is, so this failure starts from the
+    /// base delay. A clock that stepped back proves nothing.
+    fn reset_if_healthy(&mut self, at: Option<u64>) {
+        let healthy = self
+            .socket_acked_at
+            .zip(at)
+            .is_some_and(|(acked, at)| at.saturating_sub(acked) >= HEALTHY_SOCKET_MS);
+        if healthy && !self.flights.values().any(|f| matches!(f, Flight::Retry)) {
+            self.failures = 0;
+        }
+    }
     fn retry(&mut self, message: String) {
         self.retry_status(message, None)
     }
@@ -470,16 +501,6 @@ impl Control {
             diagnostic: Diagnostic::Error { message, status },
         });
         if self.connected && !self.flights.values().any(|f| matches!(f, Flight::Retry)) {
-            // A socket acknowledged at least `HEALTHY_SOCKET_MS` ago with no
-            // failure since proved the connection healthy, however long ago
-            // the last failure was: this failure, the socket's own end (an
-            // idle timeout, a deploy) included, starts from the base delay.
-            if self
-                .socket_acked_at
-                .is_some_and(|at| self.clock.saturating_sub(at) >= HEALTHY_SOCKET_MS)
-            {
-                self.failures = 0;
-            }
             self.failures = self.failures.saturating_add(1);
             let millis = (250u64.saturating_mul(1u64 << self.failures.min(7))).min(30000);
             self.effect(Flight::Retry, Operation::Timer { millis });

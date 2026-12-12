@@ -1,0 +1,30 @@
+// Names Swift treats specially: keywords, standard-library and Foundation types.
+enum Mode { default case in @deprecated(reason: "use \"case\" \\ instead") }
+model Task {
+ id UUID @default(uuid())
+ default String
+ in Int
+ func Boolean?
+ class Float
+ import DateTime
+ mode Mode
+ tags String[]
+ scores Int[]
+ note String? @deprecated(reason: "no longer shown")
+ @@id(id)
+}
+model Data {
+ owner UUID
+ key String
+ value String?
+ @@id(owner, key)
+}
+model Date {
+ id String
+ taskId UUID
+ task Task @reference(via: [taskId], onTargetDelete: delete)
+ @@id(id)
+}
+mutation Default(task Task.create, other Task.create?, many Task.create[], patch Task.update<default,note,scores>, gone Data.delete[], tag String?, label String) { saved Task  data Data? ids Task[] }
+mutation Void()
+query In(class String, store Boolean, since DateTime?, mode Mode, ids String[]) { tasks Task[] count Int? }

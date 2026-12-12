@@ -1,3 +1,4 @@
+use axton_compiler::Target;
 use serde_json::Value;
 use std::{
     env, fs,
@@ -14,7 +15,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if args.len() < 4 || args[1] != "compile" {
-        return Err("usage: axton --version | axton compile INPUT_DIR OUTPUT_DIR [--mutation-history FILE] [--initialize-mutation-history] [--model-history FILE] [--initialize-model-history] [--action-history FILE] [--initialize-action-history] [--schema-fence FILE] [--backend-runtime SPEC] [--client-runtime SPEC]".into());
+        return Err("usage: axton --version | axton compile INPUT_DIR OUTPUT_DIR [--mutation-history FILE] [--initialize-mutation-history] [--model-history FILE] [--initialize-model-history] [--action-history FILE] [--initialize-action-history] [--schema-fence FILE] [--target typescript|dart|swift]... [--backend-runtime SPEC] [--client-runtime SPEC]".into());
     }
     let input = Path::new(&args[2]);
     let out = Path::new(&args[3]);
@@ -26,6 +27,10 @@ fn run() -> Result<(), String> {
     let mut fence_path = out.join("schema.json");
     let mut backend_runtime = String::from("@axtonjs/server");
     let mut client_runtime = String::from("@axtonjs/client");
+    // Without `--target` the compiler writes what it wrote before targets
+    // existed: TypeScript and Dart. Each `--target` adds one, and the first
+    // replaces that default.
+    let mut targets: Vec<Target> = vec![];
     let mut initialize = false;
     let mut explicit_history = false;
     let mut initialize_models = false;
@@ -43,7 +48,7 @@ fn run() -> Result<(), String> {
                     .into(),
             ),
             "--mutation-history" | "--model-history" | "--action-history" | "--schema-fence"
-            | "--backend-runtime" | "--client-runtime" => {
+            | "--backend-runtime" | "--client-runtime" | "--target" => {
                 let value = args.get(index + 1).ok_or("missing option value")?;
                 match args[index].as_str() {
                     "--mutation-history" => {
@@ -59,6 +64,12 @@ fn run() -> Result<(), String> {
                         explicit_action_history = true;
                     }
                     "--schema-fence" => fence_path = PathBuf::from(value),
+                    "--target" => {
+                        let target = Target::parse(value)?;
+                        if !targets.contains(&target) {
+                            targets.push(target);
+                        }
+                    }
                     "--backend-runtime" => backend_runtime = value.clone(),
                     _ => client_runtime = value.clone(),
                 }
@@ -213,6 +224,12 @@ fn run() -> Result<(), String> {
     backend["models"] = config["backendModels"].clone();
     backend.as_object_mut().unwrap().remove("backendMutations");
     backend.as_object_mut().unwrap().remove("backendModels");
+    if targets.is_empty() {
+        targets = Target::DEFAULT.to_vec();
+    }
+    if targets.contains(&Target::Swift) {
+        axton_compiler::check_swift(&config)?;
+    }
     let mut files = vec![
         (
             out.join("schema.json"),
@@ -222,19 +239,30 @@ fn run() -> Result<(), String> {
             out.join("backend.json"),
             serde_json::to_string_pretty(&backend).unwrap(),
         ),
-        (
-            out.join("generated.ts"),
-            axton_compiler::typescript(&config),
-        ),
-        (
-            out.join("backend.ts"),
-            axton_compiler::backend_typescript(&config, &backend_runtime),
-        ),
-        (
-            out.join("client.ts"),
-            axton_compiler::client_typescript(&config, &client_runtime),
-        ),
-        (out.join("generated.dart"), axton_compiler::dart(&config)),
+    ];
+    for target in Target::ALL.into_iter().filter(|t| targets.contains(t)) {
+        match target {
+            Target::TypeScript => files.extend([
+                (
+                    out.join("generated.ts"),
+                    axton_compiler::typescript(&config),
+                ),
+                (
+                    out.join("backend.ts"),
+                    axton_compiler::backend_typescript(&config, &backend_runtime),
+                ),
+                (
+                    out.join("client.ts"),
+                    axton_compiler::client_typescript(&config, &client_runtime),
+                ),
+            ]),
+            Target::Dart => files.push((out.join("generated.dart"), axton_compiler::dart(&config))),
+            Target::Swift => {
+                files.push((out.join("generated.swift"), axton_compiler::swift(&config)?))
+            }
+        }
+    }
+    files.extend([
         (
             history_path.clone(),
             serde_json::to_string_pretty(&history).unwrap(),
@@ -243,7 +271,7 @@ fn run() -> Result<(), String> {
             model_history_path.clone(),
             serde_json::to_string_pretty(&model_history).unwrap(),
         ),
-    ];
+    ]);
     if let Some(action_history) = &action_history {
         files.push((
             action_history_path.clone(),

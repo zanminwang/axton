@@ -5,6 +5,7 @@
 // runtime thread with `context`; keep `context` alive until
 // axton_mobile_runtime_detach has returned.
 typedef void (*axton_wake)(uint64_t runtime, void *context);
+int32_t axton_mobile_runtime_configure_application_data(const char *path, char **error_out);
 uint64_t axton_mobile_runtime_open(const char *request_json, axton_wake wake, void *context, char **error_out);
 int32_t axton_mobile_runtime_submit(uint64_t runtime, const char *message_json, char **error_out);
 char *axton_mobile_runtime_drain(uint64_t runtime);

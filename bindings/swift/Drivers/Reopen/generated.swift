@@ -1,0 +1,1 @@
+../../../../integration/persistence/client/generated.swift

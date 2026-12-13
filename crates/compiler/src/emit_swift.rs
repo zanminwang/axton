@@ -794,32 +794,28 @@ fn output_type(field: &Value) -> String {
     }
 }
 
-/// How an input reaches the wire: a required `record` entry, or a statement
-/// for an optional operand that is left out when `nil`.
-enum Encoded {
-    Entry(String),
-    Store(String),
-}
-
-fn encode_input(arg: &Value, storage: &str, indent: &str) -> Encoded {
+/// One input's `record` entry.
+fn encode_input(arg: &Value, storage: &str) -> String {
     let k = s(arg, "name");
     if arg["kind"] == "value" {
-        return Encoded::Entry(format!("\"{k}\": {storage}.jsonValue"));
+        return format!("\"{k}\": {storage}.jsonValue");
     }
     let one = |x: &str| match s(arg, "operation") {
         "create" => format!("Axton.JSONValue.object({x}.createRecord)"),
         _ => format!("Axton.JSONValue.object({x}.record)"),
     };
     match s(arg, "cardinality") {
-        "list" => Encoded::Entry(format!(
+        "list" => format!(
             "\"{k}\": Axton.JSONValue.array({storage}.map {{ {} }})",
             one("$0")
-        )),
-        "optional" => Encoded::Store(format!(
-            "{indent}if let value = {storage} {{ record[\"{k}\"] = {} }}\n",
-            one("value")
-        )),
-        _ => Encoded::Entry(format!("\"{k}\": {}", one(storage))),
+        ),
+        // `nil` is sent as an explicit null, as the TypeScript and Dart
+        // clients send it: the queued request is the same in every language.
+        "optional" => format!(
+            "\"{k}\": {storage}.map {{ {} }} ?? Axton.JSONValue.null",
+            one("$0")
+        ),
+        _ => format!("\"{k}\": {}", one(storage)),
     }
 }
 
@@ -860,7 +856,6 @@ fn input_type(v: &Value, name: &str, action: &Value, o: &mut String) {
     writeln!(o, "public struct {name}Input: Swift.Sendable {{").unwrap();
     let mut slots = vec![];
     let mut required = vec![];
-    let mut stores = vec![];
     for arg in inputs {
         let k = s(arg, "name");
         let optional = arg["kind"] == "model" && arg["cardinality"] == "optional";
@@ -870,10 +865,7 @@ fn input_type(v: &Value, name: &str, action: &Value, o: &mut String) {
             optional.then_some("nil"),
             deprecation(v, "slot", &[("mutation", name), ("slot", k)]),
         );
-        match encode_input(arg, &slot.storage(), "        ") {
-            Encoded::Entry(e) => required.push(e),
-            Encoded::Store(line) => stores.push(line),
-        }
+        required.push(encode_input(arg, &slot.storage()));
         slots.push(slot);
     }
     for slot in &slots {
@@ -884,7 +876,7 @@ fn input_type(v: &Value, name: &str, action: &Value, o: &mut String) {
     }
     o.push_str(&public_init(&slots));
     o.push_str("    var record: Axton.Record {\n");
-    o.push_str(&record_body(&required, &stores, "        "));
+    o.push_str(&record_body(&required, &[], "        "));
     o.push_str("    }\n}\n\n");
 }
 
@@ -994,7 +986,6 @@ fn facades(v: &Value, current: &CurrentOperations<'_>, o: &mut String) {
         let store = store_param(action);
         let mut params = vec![];
         let mut required = vec![];
-        let mut stores = vec![];
         for arg in arr(action, "inputs") {
             let k = s(arg, "name");
             let optional = arg["kind"] == "model" && arg["cardinality"] == "optional";
@@ -1004,10 +995,7 @@ fn facades(v: &Value, current: &CurrentOperations<'_>, o: &mut String) {
                 input_type_of(arg, name),
                 if optional { " = nil" } else { "" }
             ));
-            match encode_input(arg, &ident(k), "        ") {
-                Encoded::Entry(e) => required.push(e),
-                Encoded::Store(line) => stores.push(line),
-            }
+            required.push(encode_input(arg, &ident(k)));
         }
         params.push(format!("{}: Swift.Bool = true", ident(&store)));
         writeln!(
@@ -1017,20 +1005,7 @@ fn facades(v: &Value, current: &CurrentOperations<'_>, o: &mut String) {
             params.join(", ")
         )
         .unwrap();
-        let arguments = if stores.is_empty() {
-            record_literal(&required, "        ")
-        } else {
-            writeln!(
-                o,
-                "        var arguments: Axton.Record = {}",
-                record_literal(&required, "        ")
-            )
-            .unwrap();
-            for line in &stores {
-                o.push_str(&line.replace("record[", "arguments["));
-            }
-            "arguments".to_string()
-        };
+        let arguments = record_literal(&required, "        ");
         writeln!(o, "        return try await self.client.invokeQuery(\"{name}\", version: {version}, arguments: {arguments}, store: {}) {decode}\n    }}", ident(&store)).unwrap();
     }
     o.push_str("}\n\n");

@@ -12,12 +12,15 @@ esac
 export AXTON_DART_LIBRARY="$AXTON_LIBRARY"
 cd "$root"
 cargo run -p axton-compiler --locked -- compile integration/action-e2e/source integration/action-e2e \
+ --target typescript --target dart --target swift \
   --backend-runtime ../../packages/backend/server/index.mts \
   --client-runtime ../../packages/frontend/client-js/index.mts
 cargo run -p axton-compiler --locked -- compile integration/action-e2e/evolved/source integration/action-e2e/evolved \
   --backend-runtime ../../../packages/backend/server/index.mts \
   --client-runtime ../../../packages/frontend/client-js/index.mts
 "$root/node_modules/.bin/tsc" -p integration/action-e2e
+# After the compile: the Swift driver links the generated Swift it wrote.
+if [[ "$(uname -s)" == Darwin ]]; then export AXTON_SWIFT_BIN="${AXTON_SWIFT_BIN:-$(bash "$root/scripts/build-swift-drivers.sh")}"; fi
 dart pub get --directory integration/action-runtime-dart
 dart analyze integration/action-runtime-dart/action_e2e_datetime.dart
 cluster="$(mktemp -d "${TMPDIR:-/tmp}/axton-action-e2e-pg.XXXXXX")"

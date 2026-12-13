@@ -1,0 +1,1 @@
+../../../../integration/action-e2e/generated.swift

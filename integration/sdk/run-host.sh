@@ -5,7 +5,7 @@ source "$root/scripts/env.sh"
 cd "$root"
 # Build this checkout; a binary from another worktree is not acceptance evidence.
 bash scripts/build.sh
-cargo run -p axton-compiler --locked -- compile integration/sdk/schema integration/sdk --backend-runtime ../../packages/backend/server/index.mts --client-runtime ../../packages/frontend/client-js/index.mts
+cargo run -p axton-compiler --locked -- compile integration/sdk/schema integration/sdk --target typescript --target dart --target swift --backend-runtime ../../packages/backend/server/index.mts --client-runtime ../../packages/frontend/client-js/index.mts
 cargo run -p axton-compiler --locked -- compile integration/sdk/upgraded/schema integration/sdk/upgraded --backend-runtime ../../../packages/backend/server/index.mts --client-runtime ../../../packages/frontend/client-js/index.mts
 cargo run -p axton-compiler --locked -- compile integration/sdk/versioned/schema integration/sdk/versioned --backend-runtime ../../../packages/backend/server/index.mts --client-runtime ../../../packages/frontend/client-js/index.mts
 "$root/node_modules/.bin/tsc" --noEmit --strict --exactOptionalPropertyTypes --skipLibCheck --target ES2022 --module NodeNext --moduleResolution NodeNext --allowImportingTsExtensions integration/sdk/backend-positive.ts integration/sdk/versioned/backend-positive.ts
@@ -17,6 +17,7 @@ case "$(uname -s)" in
  *) exit 1;;
 esac
 export AXTON_DART_LIBRARY="$AXTON_LIBRARY"
+if [[ "$(uname -s)" == Darwin ]]; then export AXTON_SWIFT_BIN="${AXTON_SWIFT_BIN:-$(bash "$root/scripts/build-swift-drivers.sh")}"; fi
 export AXTON_DART="${AXTON_DART:-$(command -v dart)}"
 cluster="$(mktemp -d "${TMPDIR:-/tmp}/axton-sdk-pg.XXXXXX")"
 cleanup(){ pg_ctl -D "$cluster/data" -m immediate stop >/dev/null 2>&1 || true; rm -rf -- "$cluster"; }

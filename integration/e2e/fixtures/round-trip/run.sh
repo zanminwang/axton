@@ -7,6 +7,7 @@ source "$root/scripts/env.sh"
 bash "$root/scripts/build.sh"
 (cd "$root" && cargo run -p axton-compiler --locked -- compile \
  integration/e2e/fixtures/round-trip/models integration/e2e/fixtures/round-trip/generated \
+--target typescript --target dart --target swift \
  --backend-runtime ../../../../../packages/backend/server/index.mts \
  --client-runtime ../../../../../packages/frontend/client-js/index.mts)
 (cd "$root/integration/e2e/fixtures/round-trip" && npm ci && npm run generate)

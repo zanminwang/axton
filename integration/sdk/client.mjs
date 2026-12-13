@@ -1664,4 +1664,22 @@ if (process.argv[2] === "enqueue-child") {
       await h.close();
     }
   });
+  test(
+    "A11/A12: generated Swift crosses HTTP/WebSocket, SQLite and PostgreSQL",
+    { skip: process.platform !== "darwin" && "Swift drivers need macOS" },
+    async () => {
+      assert.ok(process.env.AXTON_SWIFT_BIN, "Swift must participate on macOS");
+      const h = await host();
+      try {
+        const result = await promisify(execFile)(
+          `${process.env.AXTON_SWIFT_BIN}/axton-swift-sdk-host`,
+          [h.url],
+          { timeout: 60000 },
+        );
+        assert.match(result.stdout, /Swift actual host: PASS/);
+      } finally {
+        await h.close();
+      }
+    },
+  );
 }

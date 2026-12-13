@@ -4,7 +4,9 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 source "$root/scripts/env.sh"
 fixture="$(mktemp -d "${TMPDIR:-/tmp}/axton-scope-reopen.XXXXXX")"
 trap 'rm -rf -- "$fixture"' EXIT
-cargo run --manifest-path "$root/Cargo.toml" -p axton-compiler --locked -- compile "$root/integration/persistence/client" "$fixture" --client-runtime "$root/packages/frontend/client-js/index.mts" --backend-runtime "$root/packages/backend/server/index.mts" --mutation-history "$fixture/mutations.json" --model-history "$fixture/models.json" --action-history "$fixture/actions.json" --initialize-mutation-history --initialize-model-history --initialize-action-history
+cargo run --manifest-path "$root/Cargo.toml" -p axton-compiler --locked -- compile "$root/integration/persistence/client" "$fixture" --target typescript --target dart --target swift --client-runtime "$root/packages/frontend/client-js/index.mts" --backend-runtime "$root/packages/backend/server/index.mts" --mutation-history "$fixture/mutations.json" --model-history "$fixture/models.json" --action-history "$fixture/actions.json" --initialize-mutation-history --initialize-model-history --initialize-action-history
+# The committed generated Swift (compiled into the driver) must be current.
+cmp "$fixture/generated.swift" "$root/integration/persistence/client/generated.swift"
 # Refuse the original layout unchanged; a fresh file is independent.
 cargo test --manifest-path "$root/Cargo.toml" -p axton-sqlite --test stream_upgrade original_v02_layout_is_refused_unchanged_and_fresh_file_is_independent
 snapshot() {
@@ -33,3 +35,11 @@ dart --packages="$root/integration/generated-api/.dart_tool/package_config.json"
 
 snapshot "$fixture/dart.sqlite" "$fixture/dart.after"
 cmp "$fixture/dart.before" "$fixture/dart.after"
+if [[ "$(uname -s)" == Darwin ]]; then
+ export AXTON_SWIFT_BIN="${AXTON_SWIFT_BIN:-$(bash "$root/scripts/build-swift-drivers.sh")}"
+ python3 "$root/integration/persistence/client/seed.py" "$fixture/swift.sqlite"
+ snapshot "$fixture/swift.sqlite" "$fixture/swift.before"
+ "$AXTON_SWIFT_BIN/axton-swift-reopen" "$fixture/swift.sqlite"
+ snapshot "$fixture/swift.sqlite" "$fixture/swift.after"
+ cmp "$fixture/swift.before" "$fixture/swift.after"
+fi

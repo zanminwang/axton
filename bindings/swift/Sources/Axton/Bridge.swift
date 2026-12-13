@@ -55,6 +55,43 @@ struct EffectOutcome: Sendable {
   }
 }
 
+/// Every envelope the client submits to the runtime, in the spelling Rust
+/// decodes (`fixtures/bridge/envelopes.json` pins it for every binding).
+enum Envelope {
+  static func task(_ id: String, _ command: Record) -> Record {
+    ["type": .string("task"), "requestId": .string(id), "command": .object(command)]
+  }
+
+  static func transactionCommand(
+    _ id: String, transactionId: String, scope: String?, _ command: Record
+  ) -> Record {
+    var envelope: Record = [
+      "type": .string("transactionCommand"), "requestId": .string(id),
+      "transactionId": .string(transactionId), "command": .object(command),
+    ]
+    if let scope { envelope["scope"] = .string(scope) }
+    return envelope
+  }
+
+  static func callbackResult(
+    _ effectId: String, transactionId: JSONValue, ok: Bool, error: String?
+  ) -> Record {
+    var envelope: Record = [
+      "type": .string("callbackResult"), "effectId": .string(effectId),
+      "transactionId": transactionId, "ok": .bool(ok),
+    ]
+    if let error { envelope["error"] = .string(error) }
+    return envelope
+  }
+
+  /// `outcome` is an `EffectOutcome.wire`.
+  static func effectResult(_ effectId: String, outcome: JSONValue) -> Record {
+    ["type": .string("effectResult"), "effectId": .string(effectId), "outcome": outcome]
+  }
+
+  static let close = #"{"type":"close"}"#
+}
+
 /// How the client executes one effect kind.
 enum EffectHandler: Sendable {
   case timer
@@ -257,7 +294,7 @@ actor Bridge {
       cancellable: cancellable, checksCancellation: checksCancellation, onValue: onValue,
       onSettle: onSettle
     ) { id in
-      ["type": .string("task"), "requestId": .string(id), "command": .object(command)]
+      Envelope.task(id, command)
     }
   }
 
@@ -282,12 +319,7 @@ actor Bridge {
       cancellable: cancellable, checksCancellation: checksCancellation, onValue: onValue,
       onSettle: onSettle
     ) { id in
-      var envelope: Record = [
-        "type": .string("transactionCommand"), "requestId": .string(id),
-        "transactionId": .string(transactionId), "command": .object(command),
-      ]
-      if let scope { envelope["scope"] = .string(scope) }
-      return envelope
+      Envelope.transactionCommand(id, transactionId: transactionId, scope: scope, command)
     }
   }
 
@@ -335,7 +367,7 @@ actor Bridge {
     }
     lastRequest += 1
     let id = String(lastRequest)
-    let envelope: Record = ["type": .string("task"), "requestId": .string(id), "command": .object(command)]
+    let envelope = Envelope.task(id, command)
     guard let message = try? JSONValue.object(envelope).encoded() else {
       onSettle?(.failure(AxtonError(.invalidArgument, message: "unencodable command")))
       return false
@@ -372,10 +404,9 @@ actor Bridge {
     guard !detached else { throw AxtonError.closed }
     lastRequest += 1
     let id = String(lastRequest)
-    let message = try JSONValue.object([
-      "type": .string("task"), "requestId": .string(id),
-      "command": .object(["kind": .string("transaction")]),
-    ]).encoded()
+    let message = try JSONValue.object(
+      Envelope.task(id, ["kind": .string("transaction")])
+    ).encoded()
     let route = Route(
       continuation: nil,
       onSettle: { [weak self] result in
@@ -402,12 +433,8 @@ actor Bridge {
   /// back and fails the `transaction` task with `error`.
   func callbackResult(_ effectId: String, transactionId: String, ok: Bool, error: String?) {
     answeredTransactions.insert(transactionId)
-    var envelope: Record = [
-      "type": .string("callbackResult"), "effectId": .string(effectId),
-      "transactionId": .string(transactionId), "ok": .bool(ok),
-    ]
-    if let error { envelope["error"] = .string(error) }
-    submitQuietly(envelope)
+    submitQuietly(
+      Envelope.callbackResult(effectId, transactionId: .string(transactionId), ok: ok, error: error))
   }
 
   // MARK: Observers
@@ -490,7 +517,7 @@ actor Bridge {
   /// Answer one effect, unless it was cancelled or already answered.
   func finish(_ effectId: String, _ outcome: EffectOutcome) {
     guard effects.removeValue(forKey: effectId) != nil else { return }
-    submitQuietly(["type": .string("effectResult"), "effectId": .string(effectId), "outcome": outcome.wire])
+    submitQuietly(Envelope.effectResult(effectId, outcome: outcome.wire))
   }
 
   /// One result of a socket effect; its last one ends the effect. Nothing is
@@ -498,7 +525,7 @@ actor Bridge {
   func socketEvent(_ effectId: String, _ item: LiveSocket.Item) {
     if case .end(let outcome) = item { return finish(effectId, outcome) }
     guard effects[effectId] != nil else { return }
-    submitQuietly(["type": .string("effectResult"), "effectId": .string(effectId), "outcome": item.wire.wire])
+    submitQuietly(Envelope.effectResult(effectId, outcome: item.wire.wire))
   }
 
   /// A refusal here means the runtime is gone, which fences the input anyway.
@@ -513,7 +540,7 @@ actor Bridge {
   func close() async {
     guard !detached else { return }
     // A refusal means the runtime is already closing; `runtimeClosed` follows.
-    _ = carrier.submit(runtime, #"{"type":"close"}"#)
+    _ = carrier.submit(runtime, Envelope.close)
     await closed()
   }
 
@@ -734,19 +761,16 @@ actor Bridge {
         run.post(.callback(effectId: id, transactionId: transactionId))
         return
       }
-      submitQuietly([
-        "type": .string("callbackResult"), "effectId": .string(id),
-        "transactionId": operation["transactionId"] ?? .string(""), "ok": .bool(false),
-        "error": .string("no transaction callback"),
-      ])
+      submitQuietly(
+        Envelope.callbackResult(
+          id, transactionId: operation["transactionId"] ?? .string(""), ok: false,
+          error: "no transaction callback"))
       return
     }
     guard let handler = handlers[kind] else {
       // Rule 5.
-      submitQuietly([
-        "type": .string("effectResult"), "effectId": .string(id),
-        "outcome": EffectOutcome.failure("unsupported effect").wire,
-      ])
+      submitQuietly(
+        Envelope.effectResult(id, outcome: EffectOutcome.failure("unsupported effect").wire))
       return
     }
     switch handler {

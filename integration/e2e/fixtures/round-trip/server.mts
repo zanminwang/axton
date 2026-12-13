@@ -18,7 +18,9 @@ import { isRetryableTransactionError } from "../../../../packages/backend/server
 
 type Tx = Prisma.TransactionClient;
 
-export async function createExample() {
+export async function createExample(
+  options: { authenticate?: Parameters<typeof createBackend<Tx>>[0]["authenticate"] } = {},
+) {
   const db = new PrismaClient();
   let calls = 0;
   let loaderCalls = 0;
@@ -71,7 +73,7 @@ export async function createExample() {
         return;
       unexpected.push(error);
     },
-    authenticate: devAuth(),
+    authenticate: options.authenticate ?? devAuth(),
     authorizeStream: (viewer, stream) => stream === `User:${viewer}`,
     mutations,
     queries: {

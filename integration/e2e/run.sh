@@ -10,6 +10,7 @@ esac
 export AXTON_DART_LIBRARY="$AXTON_LIBRARY"
 export AXTON_DART="${AXTON_DART:-$(command -v dart)}"
 bash "$root/scripts/build.sh"
+if [[ "$(uname -s)" == Darwin ]]; then export AXTON_SWIFT_BIN="${AXTON_SWIFT_BIN:-$(bash "$root/scripts/build-swift-drivers.sh")}"; fi
 (cd "$root/packages/frontend/dart" && dart pub get)
 (cd "$root/integration/action-runtime-dart" && dart pub get)
 (cd "$root/integration/e2e/fixtures/round-trip" && npm ci && PRISMA_GENERATE_SKIP_AUTOINSTALL=true npm run generate)
@@ -24,6 +25,8 @@ node --test "$root/integration/e2e/round-trip.test.mjs"
 node --test "$root/integration/e2e/subscriptions.test.mjs"
 node --test "$root/integration/e2e/bootstrap.test.mjs"
 node --test "$root/integration/e2e/parity.test.mjs"
+# The same scenarios for every client language, against a killable server.
+node --test "$root/integration/e2e/clients.test.mjs"
 cargo run -p axton-compiler --locked -- compile "$root/integration/e2e/behavior/schema" "$root/integration/e2e/behavior" --backend-runtime ../../../packages/backend/server/index.mts --client-runtime ../../../packages/frontend/client-js/index.mts
 "$root/node_modules/.bin/tsc" -p "$root/integration/e2e/behavior"
 node --test --test-timeout=120000 "$root/integration/e2e/behavior/acceptance.test.mjs"

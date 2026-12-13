@@ -1,0 +1,1 @@
+../../../../integration/e2e/fixtures/round-trip/generated/generated.swift

@@ -11,6 +11,12 @@ let package = Package(
   products: [
     .library(name: "Axton", targets: ["Axton"]),
     .library(name: "AxtonMobile", targets: ["AxtonMobile"]),
+    // Command-line drivers the cross-language integration tests spawn
+    // against a real AXTON server (macOS host). See README.md, "Drivers".
+    .executable(name: "axton-swift-round-trip", targets: ["RoundTripDriver"]),
+    .executable(name: "axton-swift-sdk-host", targets: ["SDKHostDriver"]),
+    .executable(name: "axton-swift-reopen", targets: ["ReopenDriver"]),
+    .executable(name: "axton-swift-action-dates", targets: ["ActionDatesDriver"]),
   ],
   targets: [
     .binaryTarget(name: "AxtonMobileFFI", path: "AxtonMobileFFI.xcframework"),
@@ -31,5 +37,11 @@ let package = Package(
     .testTarget(name: "GoldenSampleTests", dependencies: ["Axton"], path: "Tests/GoldenSample"),
     .testTarget(name: "GoldenNamesTests", dependencies: ["Axton"], path: "Tests/GoldenNames"),
     .testTarget(name: "GoldenCompilerTests", dependencies: ["Axton"], path: "Tests/GoldenCompiler"),
+    // Each driver links one integration schema's committed generated Swift
+    // (linked as Drivers/<name>/generated.swift) against the real `Axton`.
+    .executableTarget(name: "RoundTripDriver", dependencies: ["Axton"], path: "Drivers/RoundTrip"),
+    .executableTarget(name: "SDKHostDriver", dependencies: ["Axton"], path: "Drivers/SDKHost"),
+    .executableTarget(name: "ReopenDriver", dependencies: ["Axton"], path: "Drivers/Reopen"),
+    .executableTarget(name: "ActionDatesDriver", dependencies: ["Axton"], path: "Drivers/ActionDates"),
   ]
 )

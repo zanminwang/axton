@@ -99,7 +99,7 @@ extension Client {
     try await eventually(5, "registered") { await client.bridge.registeredObservers == 1 }
     try await eventually(5, "the first value") { seen.values.count == 1 }
     task.cancel()
-    await task.value
+    try await task.value("task to end")
     #expect(seen.endedCleanly)
     try await eventually(5, "unwatched") { await client.bridge.registeredObservers == 0 }
 
@@ -128,13 +128,13 @@ extension Client {
     let (countTask, count) = Collector.consume(client.outbound.watchPendingCount())
     try await eventually(5, "three registered") { await client.bridge.registeredObservers == 3 }
     await client.close()
-    await task.value
-    await sqlTask.value
-    await countTask.value
+    try await task.value("task to end")
+    try await sqlTask.value("sqlTask to end")
+    try await countTask.value("countTask to end")
     #expect(seen.endedCleanly && sql.endedCleanly && count.endedCleanly)
     var iterator = LiveModel<Entry>(client).watch().makeAsyncIterator()
-    #expect(try await iterator.next() == nil)
-    #expect(try await iterator.next() == nil)
+    #expect(try await next(&iterator, "a watch started after close") == nil)
+    #expect(try await next(&iterator, "its next element") == nil)
   }
 
   /// A row that does not decode is reported once and holds back delivery
@@ -179,7 +179,7 @@ extension Client {
     let client = try await Client.open(at: directory.file(), schema: entrySchema, stream: "User:a")
     let watch = LiveModel<Entry>(client).watch()
     let iteration = WatchIteration(bridge: watch.bridge, command: watch.command, start: watch.start)
-    #expect(try await iteration.next() == [])
+    #expect(try await within(5, "the first value") { try await iteration.next() } == [])
     for index in 0..<200 { _ = try await client.put(Entry(id: "e\(index)", text: "t")) }
     try await eventually(5, "every request answered") { await client.bridge.pendingRoutes == 0 }
     var deliveries = 0
@@ -285,7 +285,7 @@ extension Client {
       }
       if round % 2 == 0 { try await Task.sleep(for: .microseconds(round % 7 * 50)) }
       await client.close()
-      await writer.value
+      try await writer.value("writer to end")
       try await within(5, "round \(round) ends") { await task.value }
       #expect(seen.endedCleanly, "round \(round): \(String(describing: seen.ended))")
       #expect(await client.bridge.registeredObservers == 0)
@@ -309,7 +309,7 @@ extension Client {
       _ = try await client!.put(Entry(id: "e\(round)", text: "t"))
       client = nil
       task.cancel()
-      await task.value
+      try await task.value("task to end")
     }
     let all = released
     try await eventually(30, "every released bridge freed") { all.allSatisfy { $0.value == nil } }
@@ -385,7 +385,7 @@ extension Client {
     carrier.publish(
       #"[{"type":"observerChanged","observerId":"4","snapshot":{"kind":"watch","rows":[{"n":1}]}}]"#)
     await client.close()
-    #expect(try await iteration.next() == nil)
+    #expect(try await within(5, "the end after close") { try await iteration.next() } == nil)
   }
 
   /// A terminal snapshot ends the observer; a cancelled registration that the
@@ -399,7 +399,7 @@ extension Client {
     }
     try await eventually(5, "the watch task") { carrier.submissions(ofType: "task").count == 1 }
     task.cancel()
-    _ = await task.result
+    _ = try await task.result("the cancelled watch")
     carrier.publish(
       #"[{"type":"taskCompleted","requestId":"2","ok":true,"value":{"observerId":"6"}},"#
         + #"{"type":"observerChanged","observerId":"6","snapshot":{"kind":"pending","count":3}}]"#)
@@ -425,7 +425,7 @@ extension Client {
     try await eventually(5, "the first value") { seen.values.count == 1 }
     #expect(carrier.submissions(ofType: "task").count == 1)
     task.cancel()
-    await task.value
+    try await task.value("task to end")
     try await eventually(5, "unwatched") { carrier.submissions(ofType: "task").count == 2 }
     #expect(
       carrier.submissions(ofType: "task")[1]["command"]
@@ -441,7 +441,7 @@ extension Client {
     try await eventually(5, "the watch task") { carrier.submissions(ofType: "task").count == 1 }
     carrier.publish(
       #"[{"type":"taskCompleted","requestId":"2","ok":false,"value":null,"error":"only SELECT"}]"#)
-    await task.value
+    try await task.value("task to end")
     guard case .failure(let error as AxtonError)? = seen.ended else {
       Issue.record("expected an AxtonError, got \(String(describing: seen.ended))")
       return

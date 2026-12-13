@@ -337,7 +337,7 @@ import Testing
     #expect(messages.contains("socket closed or overflow"), "\(messages)")
     #expect(messages.contains { $0.hasPrefix("live disconnected: ") }, "\(messages)")
     await client.close()
-    await task.value
+    try await task.value("task to end")
     #expect(seen.endedCleanly)
   }
 

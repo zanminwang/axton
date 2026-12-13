@@ -245,10 +245,18 @@ actor Bridge {
   /// awaiting task is cancelled; the runtime still runs it and its answer is
   /// dropped. Otherwise (a write) cancellation is checked before submission
   /// only, so the caller always learns whether the write happened (§3.7).
+  ///
+  /// `checksCancellation: false` submits even for a cancelled caller, who
+  /// then stops waiting at once: work that must reach Rust once its first
+  /// half did (`bootstrap()`).
   func task(
-    _ command: Record, cancellable: Bool, onValue: OnValue? = nil, onSettle: OnSettle? = nil
+    _ command: Record, cancellable: Bool, checksCancellation: Bool = true, onValue: OnValue? = nil,
+    onSettle: OnSettle? = nil
   ) async throws -> Answer {
-    try await route(cancellable: cancellable, onValue: onValue, onSettle: onSettle) { id in
+    try await route(
+      cancellable: cancellable, checksCancellation: checksCancellation, onValue: onValue,
+      onSettle: onSettle
+    ) { id in
       ["type": .string("task"), "requestId": .string(id), "command": .object(command)]
     }
   }

@@ -82,7 +82,7 @@ final class Keychain: Sendable {
     #expect(carrier.drained.filter { $0["operation"]?["kind"] == .string("refreshAuth") }.count == 1)
     #expect(backend.upgrades.allSatisfy(Keychain.authorised))
     await client.close()
-    await task.value
+    try await task.value("task to end")
   }
 
   /// A request that read its credential before a refresh completed, and is
@@ -195,6 +195,6 @@ final class Keychain: Sendable {
     #expect(keychain.refreshes == 1)
     #expect(backend.upgrades.map { $0.header("authorization") } == ["Bearer old", "Bearer new"])
     await client.close()
-    await task.value
+    try await task.value("task to end")
   }
 }

@@ -135,7 +135,7 @@ import Testing
     for header in ["Authorization", "content-type", "Sec-WebSocket-Key", "Upgrade"] {
       var configuration = Self.configuration(1)
       configuration.headers = [header: "x"]
-      await expectAxtonError(.invalidArgument) { try await client.connect(configuration) }
+      await expectAxtonError(.invalidArgument) { [configuration] in try await client.connect(configuration) }
     }
     await expectAxtonError(.invalidArgument) {
       try await client.connect(Self.configuration(1, directTimeout: .zero))

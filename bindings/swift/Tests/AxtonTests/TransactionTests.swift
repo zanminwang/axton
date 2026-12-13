@@ -152,7 +152,7 @@ final class Gate: Sendable {
       }
       // A child task inherits the rule.
       await expectAxtonError(.transactionActive) {
-        try await Task { try await client.pendingTasks() }.value
+        try await Task { try await client.pendingTasks() }.value("the child task")
       }
       // Another client is not this one.
       _ = try await other.put(Entry(id: "o", text: "t"))
@@ -166,7 +166,7 @@ final class Gate: Sendable {
       }
       _ = try await tx.read("Entry", identity: ["id": .string("c")])
     }
-    #expect(try await outside.withLock { $0 }!.value != nil)
+    #expect(try await outside.withLock { $0 }!.value("the outside read") != nil)
     await client.close()
     await other.close()
   }
@@ -327,7 +327,7 @@ final class Gate: Sendable {
         return Task.isCancelled
       }
     }
-    #expect(try await committing.value == true)
+    #expect(try await committing.value("the cancelled body's commit") == true)
     #expect(try await client.read("Entry", identity: ["id": .string("committed")]) != nil)
 
     // A savepoint whose body returns in a cancelled task is still released:
@@ -340,7 +340,7 @@ final class Gate: Sendable {
         }
       }
     }
-    try await released.value
+    try await released.value("the savepoint released in a cancelled task")
     #expect(try await client.read("Entry", identity: ["id": .string("in-savepoint")]) != nil)
     await client.close()
   }
@@ -429,7 +429,7 @@ final class Gate: Sendable {
         transaction.cancel()
       default: break
       }
-      let result = await transaction.result
+      let result = try await transaction.result("round \(round)'s transaction")
       if round % 4 != 1 {
         let rows = try await opened.readSQL(
           #"SELECT count(*) AS n FROM "Entry" WHERE "id" LIKE ?"#, parameters: [.string("\(id)-%")])
@@ -551,7 +551,7 @@ final class Gate: Sendable {
     } catch let error as AxtonError {
       #expect(error.message == "unawaited transaction operation")
     }
-    _ = try? await unawaited.withLock { $0 }!.value
+    _ = try await unawaited.withLock { $0 }!.result("the unawaited command")
     await client.close()
   }
 
@@ -594,7 +594,7 @@ final class Gate: Sendable {
     #expect(throws: AxtonError.self) { try ended.withLock { $0 }!.get() }
     carrier.publish(
       #"[{"type":"taskCompleted","requestId":"2","ok":false,"value":null,"error":"rolled back"}]"#)
-    _ = await transaction.result
+    _ = try await transaction.result("the transaction")
     try await eventually(5, "every route answered") { await client.bridge.pendingRoutes == 0 }
     let types = carrier.submitted.compactMap { $0["type"]?.stringValue }
     #expect(types.last(where: { $0 != "close" }) == "callbackResult", "\(types)")

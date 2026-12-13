@@ -133,6 +133,45 @@
         "version": 1
       }
     },
+    "Pin": {
+      "1": {
+        "enums": [],
+        "fields": [
+          {
+            "name": "id",
+            "nullable": false,
+            "type": {
+              "kind": "scalar",
+              "name": "string"
+            }
+          },
+          {
+            "name": "x",
+            "nullable": false,
+            "type": {
+              "kind": "scalar",
+              "name": "float"
+            }
+          },
+          {
+            "name": "ys",
+            "nullable": false,
+            "type": {
+              "element": {
+                "kind": "scalar",
+                "name": "float"
+              },
+              "kind": "list"
+            }
+          }
+        ],
+        "identity": [
+          "id"
+        ],
+        "name": "Pin",
+        "version": 1
+      }
+    },
     "Placement": {
       "1": {
         "enums": [],

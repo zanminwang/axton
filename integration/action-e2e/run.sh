@@ -22,7 +22,7 @@ cargo run -p axton-compiler --locked -- compile integration/action-e2e/evolved/s
 # After the compile: the Swift driver links the generated Swift it wrote.
 if [[ "$(uname -s)" == Darwin ]]; then export AXTON_SWIFT_BIN="${AXTON_SWIFT_BIN:-$(bash "$root/scripts/build-swift-drivers.sh")}"; fi
 dart pub get --directory integration/action-runtime-dart
-dart analyze integration/action-runtime-dart/action_e2e_datetime.dart
+dart analyze integration/action-runtime-dart/action_e2e_datetime.dart integration/action-runtime-dart/action_e2e_float.dart
 cluster="$(mktemp -d "${TMPDIR:-/tmp}/axton-action-e2e-pg.XXXXXX")"
 cleanup(){ pg_ctl -D "$cluster/data" -m immediate stop >/dev/null 2>&1 || true; rm -rf -- "$cluster"; }
 trap cleanup EXIT

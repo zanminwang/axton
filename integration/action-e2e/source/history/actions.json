@@ -388,6 +388,198 @@
         "version": 1
       }
     },
+    "MovePin": {
+      "1": {
+        "input": {
+          "enums": [],
+          "models": [
+            {
+              "fields": [
+                {
+                  "name": "id",
+                  "nullable": false,
+                  "type": {
+                    "kind": "scalar",
+                    "name": "string"
+                  }
+                },
+                {
+                  "name": "x",
+                  "nullable": false,
+                  "type": {
+                    "kind": "scalar",
+                    "name": "float"
+                  }
+                },
+                {
+                  "name": "ys",
+                  "nullable": false,
+                  "type": {
+                    "element": {
+                      "kind": "scalar",
+                      "name": "float"
+                    },
+                    "kind": "list"
+                  }
+                }
+              ],
+              "identity": [
+                "id"
+              ],
+              "name": "Pin"
+            }
+          ]
+        },
+        "inputs": [
+          {
+            "allowedPatchFields": [
+              "x",
+              "ys"
+            ],
+            "cardinality": "single",
+            "kind": "model",
+            "model": "Pin",
+            "name": "pin",
+            "operation": "update"
+          }
+        ],
+        "kind": "mutation",
+        "name": "MovePin",
+        "outputEnums": [],
+        "outputs": [
+          {
+            "cardinality": "single",
+            "handlerType": {
+              "fields": [
+                {
+                  "name": "id",
+                  "type": {
+                    "kind": "scalar",
+                    "name": "string"
+                  }
+                }
+              ],
+              "kind": "identity",
+              "model": "Pin"
+            },
+            "kind": "model",
+            "model": "Pin",
+            "modelReadVersion": 1,
+            "name": "pin",
+            "source": "handlerIdentity"
+          }
+        ],
+        "prerequisites": [],
+        "requirements": [],
+        "sequence": null,
+        "version": 1
+      }
+    },
+    "PlacePin": {
+      "1": {
+        "input": {
+          "enums": [],
+          "models": [
+            {
+              "fields": [
+                {
+                  "name": "id",
+                  "nullable": false,
+                  "type": {
+                    "kind": "scalar",
+                    "name": "string"
+                  }
+                },
+                {
+                  "name": "x",
+                  "nullable": false,
+                  "type": {
+                    "kind": "scalar",
+                    "name": "float"
+                  }
+                },
+                {
+                  "name": "ys",
+                  "nullable": false,
+                  "type": {
+                    "element": {
+                      "kind": "scalar",
+                      "name": "float"
+                    },
+                    "kind": "list"
+                  }
+                }
+              ],
+              "identity": [
+                "id"
+              ],
+              "name": "Pin"
+            }
+          ]
+        },
+        "inputs": [
+          {
+            "cardinality": "single",
+            "kind": "model",
+            "model": "Pin",
+            "name": "pin",
+            "operation": "create"
+          },
+          {
+            "cardinality": "single",
+            "kind": "value",
+            "list": false,
+            "name": "at",
+            "nullable": false,
+            "required": true,
+            "type": {
+              "kind": "scalar",
+              "name": "float"
+            }
+          }
+        ],
+        "kind": "mutation",
+        "name": "PlacePin",
+        "outputEnums": [],
+        "outputs": [
+          {
+            "cardinality": "single",
+            "handlerType": {
+              "fields": [
+                {
+                  "name": "id",
+                  "type": {
+                    "kind": "scalar",
+                    "name": "string"
+                  }
+                }
+              ],
+              "kind": "identity",
+              "model": "Pin"
+            },
+            "kind": "model",
+            "model": "Pin",
+            "modelReadVersion": 1,
+            "name": "pin",
+            "source": "handlerIdentity"
+          },
+          {
+            "cardinality": "single",
+            "kind": "value",
+            "name": "at",
+            "source": "handlerValue",
+            "type": {
+              "kind": "scalar",
+              "name": "float"
+            }
+          }
+        ],
+        "prerequisites": [],
+        "requirements": [],
+        "sequence": null,
+        "version": 1
+      }
+    },
     "PublishEntry": {
       "1": {
         "input": {

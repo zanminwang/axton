@@ -216,8 +216,12 @@ impl<S: ClientStore> Engine<'_, S> {
             let action = schema.action(&name, version)?;
             let input = wire::reconstruct_input(&operations)?;
             let normalized = normalize_action_args(&schema, action, &input)?;
+            // Saved values are canonical JSON, which writes a whole Float as
+            // `1`: compare in that form, not as `serde_json` numbers
+            // (`1 != 1.0`).
             for (key, value) in input.as_object().unwrap() {
-                if normalized.get(key) != Some(value) {
+                let canonical = normalized.get(key).map(canonical_json).transpose()?;
+                if canonical != Some(canonical_json(value)?) {
                     return Err(invalid("noncanonical saved input"));
                 }
             }
@@ -242,7 +246,9 @@ impl<S: ClientStore> Engine<'_, S> {
                     },
                 })
                 .collect();
-            if serde_json::to_value(expected)? != serde_json::to_value(actual)? {
+            if canonical_json(&serde_json::to_value(expected)?)?
+                != canonical_json(&serde_json::to_value(actual)?)?
+            {
                 return Err(invalid("input operations differ from retained descriptor"));
             }
             for o in &operations {

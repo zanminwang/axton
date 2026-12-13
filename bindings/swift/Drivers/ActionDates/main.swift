@@ -1,7 +1,9 @@
 // Port of integration/action-runtime-dart/action_e2e_datetime.dart: Date
 // values keep AXTON's millisecond precision through the optimistic write, the
 // durable queue, the canonical result and the typed result; an omitted and a
-// null optional operand queue identically.
+// null optional operand queue identically. Then whole-number Floats
+// (AXTON-37): a `Double` of 0, 1, -1 or 1e15 in a Model input, a list and an
+// argument settles, and the server's rows read back as the same doubles.
 //
 //   axton-swift-action-dates URL PATH
 import Axton
@@ -34,6 +36,42 @@ func instant(hour: Int, nanosecond: Int, zone: TimeZone) throws -> Date {
 func wire(_ date: Date) -> String {
   if case .string(let text) = date.axtonPrecision.jsonValue { return text }
   return ""
+}
+
+/// `call.value`, or a failure naming the act after ten seconds instead of a hang.
+func settled<T: Sendable>(_ label: String, _ body: @escaping @Sendable () async throws -> T) async throws -> T {
+  try await withThrowingTaskGroup(of: T.self) { group in
+    group.addTask { try await body() }
+    group.addTask {
+      try await Task.sleep(for: .seconds(10))
+      throw Failed("\(label) never settled")
+    }
+    defer { group.cancelAll() }
+    return try await group.next()!
+  }
+}
+
+func wholeNumberFloats(_ client: GeneratedClient) async throws {
+  for x in [0.0, 1.0, -1.0, 1e15, -0.0, 0.5] {
+    let id = "swift-pin-\(x)"
+    let expected = x == 0 ? 0.0 : x
+    let call = try await client.mutations.placePin(
+      PlacePinInput(pin: PinCreate(id: id, x: x, ys: [x, 0.5, 2]), at: x))
+    let result = try await settled("PlacePin x=\(x)") { try await call.value }
+    try check(
+      result.pin.x == expected && result.pin.x.sign == expected.sign && result.at == expected
+        && result.pin.ys == [expected, 0.5, 2],
+      "PlacePin x=\(x) result")
+    let read = try await client.models.pin.get(PinIdentity(id: id))
+    try check(
+      read?.x == expected && read?.x.sign == expected.sign && read?.ys == [expected, 0.5, 2],
+      "Pin x=\(x) reads back")
+  }
+  let move = try await client.mutations.movePin(
+    MovePinInput(pin: MovePinPinUpdate(id: "swift-pin-0.5", x: 1, ys: [0, 1])))
+  let moved = try await settled("MovePin x=1") { try await move.value }
+  try check(moved.pin.x == 1 && moved.pin.ys == [0, 1], "MovePin result")
+  print("Swift whole-number Floats: passed")
 }
 
 func run(_ url: String, _ path: String) async throws {
@@ -100,6 +138,7 @@ func run(_ url: String, _ path: String) async throws {
       RestampInput(note: RestampNoteUpdate(id: id, createdAt: created), at: at))
     let result = try await call.value
     try check(result.at == at.axtonPrecision, "typed scalar result precision")
+    try await wholeNumberFloats(client)
     print("Swift Date precision and omitted operand: passed")
     let facts: [String: String] = [
       "note": id.uuidString.lowercased(), "created": wire(created), "moved": wire(moved), "at": wire(at),

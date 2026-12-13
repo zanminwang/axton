@@ -30,6 +30,8 @@ export async function createFixture() {
     note?: { id: string; createdAt?: Date } | null;
     at: Date;
   }[] = [];
+  /** Every PlacePin and MovePin argument exactly as a handler received it. */
+  const pins: unknown[] = [];
   const queryExecutions = { todoPage: 0, countTodos: 0 };
   let failQueries = false;
   let queryGate: (() => Promise<void>) | undefined;
@@ -177,6 +179,31 @@ export async function createFixture() {
       ctx.invalidate.media(args.media.map((row) => row.id));
       ctx.stream.track.placement(args.placement.id);
       ctx.invalidate.placement(args.placement.id);
+    },
+    async placePin({ ctx, args }) {
+      handlerCalls++;
+      pins.push(structuredClone(args));
+      await ctx.tx.query(
+        "INSERT INTO action_e2e_pin(id,x,ys) VALUES($1,$2,$3)",
+        [args.pin.id, args.pin.x, JSON.stringify(args.pin.ys)],
+      );
+      ctx.stream.track.pin(args.pin.id);
+      ctx.invalidate.pin(args.pin.id);
+      return { pin: { id: args.pin.id }, at: args.at };
+    },
+    async movePin({ ctx, args }) {
+      handlerCalls++;
+      pins.push(structuredClone(args));
+      await ctx.tx.query(
+        "UPDATE action_e2e_pin SET x=COALESCE($2,x),ys=COALESCE($3,ys) WHERE id=$1",
+        [
+          args.pin.id,
+          args.pin.x ?? null,
+          args.pin.ys ? JSON.stringify(args.pin.ys) : null,
+        ],
+      );
+      ctx.invalidate.pin(args.pin.id);
+      return { pin: { id: args.pin.id } };
     },
     async retitleTodos({ ctx, args }) {
       handlerCalls++;
@@ -341,6 +368,19 @@ export async function createFixture() {
       }
       return rows;
     },
+    // PostgreSQL returns whole doubles as JavaScript integers: 1, not 1.0.
+    async pin({ ids, tx }) {
+      const { rows } = await tx.query(
+        "SELECT id,x,ys FROM action_e2e_pin WHERE id=ANY($1)",
+        [ids.map(({ id }) => id)],
+      );
+      return ids.map(({ id }) => {
+        const row = rows.find((row) => row.id === id);
+        return row
+          ? { id: String(row.id), x: Number(row.x), ys: row.ys as number[] }
+          : null;
+      });
+    },
     async todo({ ids, tx }) {
       loaderCalls++;
       const rows: ({ id: string; title: string } | null)[] = [];
@@ -389,6 +429,8 @@ export async function createFixture() {
       return loaderCalls;
     },
     notes,
+    /** PlacePin and MovePin arguments in arrival order. */
+    pins,
     /** Restamp arguments in arrival order. */
     restamps,
     /** Real handler executions of the fresh Queries. */
@@ -435,6 +477,9 @@ export async function createFixture() {
       );
       await pool.query(
         "CREATE TABLE action_e2e_placement(id text PRIMARY KEY,entry_id text NOT NULL REFERENCES action_e2e_entry(id),journal text NOT NULL,position integer NOT NULL)",
+      );
+      await pool.query(
+        "CREATE TABLE action_e2e_pin(id text PRIMARY KEY,x double precision NOT NULL,ys jsonb NOT NULL)",
       );
     },
     async listen() {

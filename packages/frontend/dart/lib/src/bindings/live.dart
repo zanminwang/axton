@@ -17,7 +17,10 @@ class HttpFailure extends HttpException {
   /// [statusCode] it is what tells the runtime a refusal that ends the
   /// connection (403 `store.binding` or `stream.forbidden`, 426
   /// `protocol.unsupported`) from a failure it retries; the message is never
-  /// read. A custom transport passes it to keep that distinction.
+  /// read. A custom transport passes it to keep that distinction. Such a
+  /// refusal is terminal until the next `connect`: it is reported once,
+  /// nothing is retried, and `bootstrap()` fails with this code. A 403 or
+  /// 426 whose body has another code (or none) is retried.
   final String? code;
   HttpFailure(String what, this.statusCode, String body, {String? code})
     : code = code ?? bodyCode(body),

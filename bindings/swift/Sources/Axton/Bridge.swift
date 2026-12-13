@@ -59,6 +59,8 @@ struct EffectOutcome: Sendable {
 enum EffectHandler: Sendable {
   case timer
   case http(HTTPTransport)
+  case socket(HTTPTransport, LiveSocket.Limits)
+  case refreshAuth(Credentials)
   case prerequisite([String: PrerequisiteHandler])
 }
 
@@ -84,15 +86,14 @@ actor Bridge {
   private nonisolated let reports: AsyncStream<ClientReport>.Continuation
   /// `Client.connection`, readable without awaiting.
   nonisolated let currentConnection = Mutex<Connection?>(nil)
+  /// The Stream the Store is bound to.
+  nonisolated let stream: String
 
   /// Request ids: decimal strings from one increasing counter. Open is `1`.
   private var lastRequest = 1
   private var routes: [String: Route] = [:]
   private var handlers: [String: EffectHandler]
   private var effects: [String: Task<Void, Never>] = [:]
-  /// Effects deliberately left unanswered until the runtime cancels them:
-  /// `socket`, until the live-sync unit (see `effect(_:)`).
-  private var held: Set<String> = []
   private var calls: [String: WeakCall] = [:]
   /// Registered observers by `observerId`: how each turns a snapshot into an
   /// element, and where the element goes.
@@ -102,6 +103,17 @@ actor Bridge {
   /// its body never starts (design §4.10, rule 3).
   private var callbacks: Set<String> = []
   private var connection: (handle: Connection, transport: HTTPTransport)?
+  /// The bound Stream's status registration, fanned out to `watchStatus`
+  /// iterators (design §4.10, rule 9).
+  private var status = StatusRegistration()
+  /// Transactions whose result was sent: no command of theirs is sent after
+  /// it. Forgotten when the `transaction` task completes; the runtime
+  /// refuses later ones itself.
+  private var answeredTransactions: Set<String> = []
+  /// Test seam: transactions whose result was sent and that have not settled.
+  var answeredTransactionCount: Int { answeredTransactions.count }
+  /// Test seam: the frame buffer of the next sockets.
+  var socketLimits = LiveSocket.Limits()
   private(set) var detached = false
   private var closeWaiters: [CheckedContinuation<Void, Never>] = []
   /// Test seam: the order requests were admitted and completed in.
@@ -153,13 +165,15 @@ actor Bridge {
 
   private init(
     runtime: UInt64, carrier: any Carrier, box: Unmanaged<WakeBox>,
-    reports: AsyncStream<ClientReport>.Continuation, handlers: [String: EffectHandler]
+    reports: AsyncStream<ClientReport>.Continuation, handlers: [String: EffectHandler],
+    stream: String
   ) {
     self.runtime = runtime
     self.carrier = carrier
     self.box = box
     self.reports = reports
     self.handlers = handlers
+    self.stream = stream
     wakeBox = WeakReference(box.takeUnretainedValue())
   }
 
@@ -173,6 +187,7 @@ actor Bridge {
     }
     for call in calls.values { call.core?.end() }
     for observer in observers.values { observer.end() }
+    for sink in status.sinks.values { sink.end() }
     for route in routes.values { route.settle(.failure(AxtonError.closed)) }
     box.takeUnretainedValue().continuation.finish()
     // No wake runs after `detach` returned, so Rust holds no pointer to it.
@@ -187,7 +202,7 @@ actor Bridge {
   /// detaches, and throws its reason; a refused one throws at once.
   static func open(
     carrier: any Carrier, request: String, handlers: [String: EffectHandler],
-    reports: AsyncStream<ClientReport>.Continuation
+    reports: AsyncStream<ClientReport>.Continuation, stream: String = ""
   ) async throws -> (Bridge, JSONValue) {
     let (wakes, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
     let box = Unmanaged.passRetained(WakeBox(continuation))
@@ -198,7 +213,8 @@ actor Bridge {
       throw AxtonError(runtimeMessage: error ?? "runtime open failed", details: nil)
     }
     let bridge = Bridge(
-      runtime: runtime, carrier: carrier, box: box, reports: reports, handlers: handlers)
+      runtime: runtime, carrier: carrier, box: box, reports: reports, handlers: handlers,
+      stream: stream)
     do {
       let opened = try await bridge.start(wakes)
       return (bridge, opened)
@@ -248,7 +264,13 @@ actor Bridge {
     _ transactionId: String, scope: String?, _ command: Record, cancellable: Bool,
     checksCancellation: Bool = true, onValue: OnValue? = nil, onSettle: OnSettle? = nil
   ) async throws -> Answer {
-    try await route(
+    guard !answeredTransactions.contains(transactionId) else {
+      // The result was sent: a command now would reach Rust after it.
+      let error = AxtonError(.transactionClosed, message: AxtonError.Code.transactionClosed.rawValue)
+      onSettle?(.failure(error))
+      throw error
+    }
+    return try await route(
       cancellable: cancellable, checksCancellation: checksCancellation, onValue: onValue,
       onSettle: onSettle
     ) { id in
@@ -346,7 +368,15 @@ actor Bridge {
       "type": .string("task"), "requestId": .string(id),
       "command": .object(["kind": .string("transaction")]),
     ]).encoded()
-    let route = Route(continuation: nil, onSettle: { run.post(.completed($0)) }, run: run)
+    let route = Route(
+      continuation: nil,
+      onSettle: { [weak self] result in
+        // Runs inside dispatch, on this bridge, after the result was sent.
+        if let transactionId = run.transactionId {
+          _ = self?.assumeIsolated { $0.answeredTransactions.remove(transactionId) }
+        }
+        run.post(.completed(result))
+      }, run: run)
     routes[id] = route
     if let refusal = carrier.submit(runtime, message) {
       routes.removeValue(forKey: id)
@@ -363,6 +393,7 @@ actor Bridge {
   /// The body of `effectId` ended: `ok` commits, otherwise the runtime rolls
   /// back and fails the `transaction` task with `error`.
   func callbackResult(_ effectId: String, transactionId: String, ok: Bool, error: String?) {
+    answeredTransactions.insert(transactionId)
     var envelope: Record = [
       "type": .string("callbackResult"), "effectId": .string(effectId),
       "transactionId": .string(transactionId), "ok": .bool(ok),
@@ -403,8 +434,10 @@ actor Bridge {
   }
 
   /// Stop delivering `observerId` and tell the runtime; a closed runtime
-  /// already stopped it.
+  /// already stopped it. A `watchStatus` iterator only leaves the fan-out:
+  /// the runtime keeps the registration, which it cannot unwatch.
   func unwatch(_ observerId: String) {
+    if status.sinks.removeValue(forKey: observerId) != nil { return }
     guard observers.removeValue(forKey: observerId) != nil else { return }
     send(["kind": .string("unwatch"), "observerId": .string(observerId)])
   }
@@ -412,6 +445,10 @@ actor Bridge {
   /// One `observerChanged`, applied synchronously: a terminal snapshot ends
   /// its observer; a patch that does not apply asks once for a full one.
   private func observerChanged(_ id: String, _ snapshot: Record) {
+    if id == status.observerId {
+      statusChanged(snapshot)
+      return
+    }
     guard var observer = observers.removeValue(forKey: id) else { return }
     if snapshot["closed"] == .bool(true) {
       observer.end()
@@ -446,6 +483,14 @@ actor Bridge {
   func finish(_ effectId: String, _ outcome: EffectOutcome) {
     guard effects.removeValue(forKey: effectId) != nil else { return }
     submitQuietly(["type": .string("effectResult"), "effectId": .string(effectId), "outcome": outcome.wire])
+  }
+
+  /// One result of a socket effect; its last one ends the effect. Nothing is
+  /// sent once the runtime cancelled it.
+  func socketEvent(_ effectId: String, _ item: LiveSocket.Item) {
+    if case .end(let outcome) = item { return finish(effectId, outcome) }
+    guard effects[effectId] != nil else { return }
+    submitQuietly(["type": .string("effectResult"), "effectId": .string(effectId), "outcome": item.wire.wire])
   }
 
   /// A refusal here means the runtime is gone, which fences the input anyway.
@@ -491,6 +536,8 @@ actor Bridge {
   func install(_ handle: Connection, _ transport: HTTPTransport) {
     connection = (handle, transport)
     handlers["http"] = .http(transport)
+    handlers["socket"] = .socket(transport, socketLimits)
+    if transport.credentials.refreshes { handlers["refreshAuth"] = .refreshAuth(transport.credentials) }
     currentConnection.withLock { $0 = handle }
   }
 
@@ -500,8 +547,84 @@ actor Bridge {
     guard let current = connection, current.handle === handle else { return }
     connection = nil
     handlers["http"] = nil
+    handlers["socket"] = nil
+    handlers["refreshAuth"] = nil
     current.transport.session.invalidate()
     currentConnection.withLock { if $0 === handle { $0 = nil } }
+  }
+
+  // MARK: Stream status
+
+  /// The status registration of the bound Stream: one runtime observer,
+  /// shared by every `watchStatus` iterator.
+  struct StatusRegistration {
+    var observerId: String?
+    var subscribing = false
+    var last: StreamStatus?
+    var sinks: [String: WatchSink<StreamStatus>] = [:]
+    var lastSink = 0
+  }
+
+  /// Add a `watchStatus` iterator: it gets the current status, if known,
+  /// then each different one. Subscribes when no registration lives.
+  func attachStatus(_ sink: WatchSink<StreamStatus>) {
+    guard !detached else { return sink.end() }
+    status.lastSink += 1
+    let key = "status:\(status.lastSink)"
+    guard sink.registered(key) else { return }
+    status.sinks[key] = sink
+    if let last = status.last { sink.yield(last) }
+    subscribeStatus()
+  }
+
+  /// Send `streamSubscribe` unless a registration lives or is being made,
+  /// or nobody watches.
+  private func subscribeStatus() {
+    guard status.observerId == nil, !status.subscribing, !status.sinks.isEmpty else { return }
+    status.subscribing = true
+    send(["kind": .string("streamSubscribe"), "stream": .string(stream)]) { [weak self] result in
+      // Inside dispatch, or synchronously in `send`: this bridge's executor.
+      self?.assumeIsolated { $0.statusSubscribed(result) }
+    }
+  }
+
+  private func statusSubscribed(_ result: Result<JSONValue, any Error>) {
+    status.subscribing = false
+    switch result {
+    case .success(let value): adoptStatus(value)
+    case .failure(let error):
+      let sinks = status.sinks
+      status.sinks.removeAll()
+      for sink in sinks.values { sink.fail(error) }
+    }
+  }
+
+  /// A `streamSubscribe` answer: its observer publishes the status from the
+  /// next event on. Runs while the answer is dispatched (rule 2).
+  func adoptStatus(_ value: JSONValue) {
+    if let id = value["observerId"]?.stringValue { status.observerId = id }
+  }
+
+  /// `resetStore` closed every registration: forget it, and subscribe again
+  /// for the iterators still watching (rule 9).
+  func storeReset() {
+    status.observerId = nil
+    subscribeStatus()
+  }
+
+  private func statusChanged(_ snapshot: Record) {
+    if snapshot["closed"] == .bool(true) {
+      // Removed or rebuilt away; iterators do not see the terminal snapshot.
+      status.observerId = nil
+      return
+    }
+    guard let next = try? StreamStatus(snapshot: snapshot) else {
+      reports.yield(.failure(message: "undecodable stream status: \(JSONValue.object(snapshot))"))
+      return
+    }
+    guard next != status.last else { return }
+    status.last = next
+    for sink in status.sinks.values { sink.yield(next) }
   }
 
   // MARK: Drain and dispatch
@@ -540,7 +663,6 @@ actor Bridge {
     case "cancelEffect":
       if let id = event["effectId"]?.stringValue {
         effects.removeValue(forKey: id)?.cancel()
-        held.remove(id)
         callbacks.remove(id)
       }
     case "callCompleted":
@@ -611,18 +733,8 @@ actor Bridge {
       ])
       return
     }
-    if kind == "socket" {
-      // Until the live-sync unit, no socket opens, and none fails: a failed
-      // socket makes the core handshake again, and a successful handshake
-      // resets its backoff, so the client would handshake every 500 ms.
-      // Unanswered, the core keeps catching up over HTTP, as it does while
-      // a socket connects, and cancels it with the connection.
-      held.insert(id)
-      return
-    }
     guard let handler = handlers[kind] else {
-      // Rule 5. `refreshAuth` lands here until its unit: the core counts it
-      // as a failed request and backs off (250 ms doubling to 30 s).
+      // Rule 5.
       submitQuietly([
         "type": .string("effectResult"), "effectId": .string(id),
         "outcome": EffectOutcome.failure("unsupported effect").wire,
@@ -637,6 +749,18 @@ actor Bridge {
         // overdue timer fires as soon as the process runs again.
         do { try await Task.sleep(for: .milliseconds(millis)) } catch { return }
         await self?.finish(id, .success())
+      }
+    case .socket(let transport, let limits):
+      let socket = LiveSocket(subscribe: operation["subscribe"]?.stringValue ?? "", limits: limits)
+      let bridge = WeakReference(self)
+      effects[id] = Task.detached {
+        await socket.run(transport) { item in await bridge.value?.socketEvent(id, item) }
+      }
+    case .refreshAuth(let credentials):
+      effects[id] = Task.detached { [weak self] in
+        let outcome = await credentials.refresh()
+        if Task.isCancelled { return }
+        await self?.finish(id, outcome)
       }
     case .http(let transport):
       let route = operation["route"]?.stringValue ?? ""
@@ -718,7 +842,6 @@ actor Bridge {
     carrier.detach(runtime)
     for task in effects.values { task.cancel() }
     effects.removeAll()
-    held.removeAll()
     if let current = connection {
       current.handle.markStopped()
       uninstall(current.handle)
@@ -735,6 +858,9 @@ actor Bridge {
     let ended = observers
     observers.removeAll()
     for observer in ended.values { observer.end() }
+    let sinks = status.sinks
+    status = StatusRegistration()
+    for sink in sinks.values { sink.end() }
     reports.finish()
     box.takeUnretainedValue().continuation.finish()
     let waiters = closeWaiters
@@ -745,7 +871,8 @@ actor Bridge {
   // MARK: Test seams
 
   func startLog() { log = ([], []) }
-  var heldEffects: Int { held.count }
+  var runningEffects: Int { effects.count }
+  var statusIterators: Int { status.sinks.count }
   var registeredCalls: Int { calls.count }
   var registeredObservers: Int { observers.count }
   var pendingRoutes: Int { routes.count }

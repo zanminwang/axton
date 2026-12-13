@@ -94,7 +94,7 @@ public final class Client: Sendable {
     do {
       (bridge, opened) = try await Bridge.open(
         carrier: carrier, request: try JSONValue.object(request).encoded(), handlers: handlers,
-        reports: continuation)
+        reports: continuation, stream: stream)
     } catch {
       continuation.finish()
       throw error
@@ -121,7 +121,13 @@ public final class Client: Sendable {
   /// Replace the Store's content and delivery incarnation. Refused with
   /// pending work unless `discardPending` is true.
   public func resetStore(discardPending: Bool = false) async throws {
-    _ = try await write(["kind": .string("resetStore"), "discardPending": .bool(discardPending)])
+    _ = try await write(
+      ["kind": .string("resetStore"), "discardPending": .bool(discardPending)],
+      onValue: { bridge, _ in
+        // The reset closed every registration; `watchStatus` subscribes again.
+        bridge.storeReset()
+        return nil
+      })
   }
 
   // MARK: Connection
@@ -160,6 +166,42 @@ public final class Client: Sendable {
   /// The active connection, if any.
   public var connection: Connection? {
     bridge.currentConnection.withLock { $0 }
+  }
+
+  /// Wait until the bound Stream's Bootstrap has completed. Returns at once,
+  /// offline too, when it already has.
+  ///
+  /// Sends `streamSubscribe` and then `streamBootstrap` for the identity it
+  /// answered, as Dart does. The runtime runs the load over the connection
+  /// and answers when its run completes; offline it waits, with no timeout.
+  /// Throws `AxtonError`: `.bootstrapSuperseded` when a later run replaced
+  /// the one this call waited for, `.subscriptionClosed` when `resetStore`
+  /// closed the registration, `.clientClosed`, or the stored failure's own
+  /// code. Cancelling the caller stops the wait; the load continues.
+  public func bootstrap() async throws {
+    try admit()
+    let subscribed = try await bridge.task(
+      ["kind": .string("streamSubscribe"), "stream": .string(bridge.stream)], cancellable: true,
+      onValue: { bridge, value in
+        bridge.adoptStatus(value)
+        return nil
+      })
+    guard let state = subscribed.value["state"]?.objectValue,
+      let subscription = state["subscriptionId"], case .int = subscription
+    else { throw mismatch(subscribed.value, "{observerId, state: {subscriptionId}}") }
+    _ = try await bridge.task(
+      [
+        "kind": .string("streamBootstrap"), "stream": .string(bridge.stream),
+        "subscriptionId": subscription,
+      ], cancellable: true)
+  }
+
+  /// The bound Stream's connection and Bootstrap status: the current status,
+  /// then each different one. Every iterator shares one runtime
+  /// registration. It ends when the client closes; after `resetStore` it
+  /// continues with the new registration's status.
+  public func watchStatus() -> Watch<StreamStatus> {
+    Watch(bridge: bridge) { bridge, sink in bridge.attachStatus(sink) }
   }
 
   // MARK: Writes

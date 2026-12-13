@@ -27,6 +27,13 @@ public struct Watch<Element: Sendable>: AsyncSequence, Sendable {
     }
   }
 
+  /// A watch whose iterators `start` themselves on the bridge.
+  init(bridge: Bridge, start: @escaping @Sendable (isolated Bridge, WatchSink<Element>) -> Void) {
+    self.bridge = bridge
+    command = [:]
+    self.start = { bridge, _, sink in start(bridge, sink) }
+  }
+
   public struct AsyncIterator: AsyncIteratorProtocol {
     let state: WatchIteration<Element>
 

@@ -94,7 +94,7 @@ final class ScriptedCarrier: Carrier {
     }
     #expect(messages.first?.hasPrefix("undecodable event: ") == true, "\(messages)")
     #expect(messages.last == "after")
-    #expect(await bridge.heldEffects == 0)
+    #expect(await bridge.runningEffects == 0)
     #expect(carrier.submissions(ofType: "effectResult").isEmpty)
     await bridge.close()
   }
@@ -139,16 +139,19 @@ final class ScriptedCarrier: Carrier {
     #expect(await bridge.detached)
   }
 
-  /// The `socket` effect is held unanswered until the runtime cancels it.
-  @Test func aSocketEffectIsHeldUntilCancelled() async throws {
+  /// Without a connection there is no `socket` or `refreshAuth` handler:
+  /// both are answered at once as unsupported (rule 5).
+  @Test func socketAndRefreshEffectsWithoutAConnectionAreUnsupported() async throws {
     let carrier = ScriptedCarrier()
     let (bridge, _) = try await Self.open(carrier)
     carrier.publish(
-      #"[{"type":"effect","effectId":"3","operation":{"kind":"socket","subscribe":"{}"}}]"#)
-    try await eventually(5, "the socket held") { await bridge.heldEffects == 1 }
-    carrier.publish(#"[{"type":"cancelEffect","effectId":"3"}]"#)
-    try await eventually(5, "the socket released") { await bridge.heldEffects == 0 }
-    #expect(carrier.submissions(ofType: "effectResult").isEmpty)
+      #"[{"type":"effect","effectId":"3","operation":{"kind":"socket","subscribe":"{}"}},"#
+        + #"{"type":"effect","effectId":"4","operation":{"kind":"refreshAuth"}}]"#)
+    try await eventually(5, "both answered") { carrier.submissions(ofType: "effectResult").count == 2 }
+    for result in carrier.submissions(ofType: "effectResult") {
+      #expect(result["outcome"] == .object(["ok": .bool(false), "error": .object(["message": .string("unsupported effect")])]))
+    }
+    #expect(await bridge.runningEffects == 0)
     await bridge.close()
   }
 }

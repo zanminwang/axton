@@ -131,7 +131,11 @@ const ops: Record<string, (request: any) => Promise<unknown>> = {
 const describe = (error: any) =>
   error instanceof CallError
     ? { kind: "CallError", code: error.code }
-    : { kind: "other", message: String(error?.message ?? error) };
+    : {
+        kind: "other",
+        message: String(error?.message ?? error),
+        ...(typeof error?.code === "string" ? { code: error.code } : {}),
+      };
 
 const running: Promise<void>[] = [];
 send({ event: "ready" });

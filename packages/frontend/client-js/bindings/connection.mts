@@ -76,9 +76,11 @@ export class AxtonReport extends Error {
 
 /**
  * The server refused this client's admission: `status` and `body` are what
- * the backend's `admit` answered (`body` is the response text when it is not
- * JSON). Handed to `onError` once; the connection has stopped and retries
- * nothing. Connect again, with other `headers`, to try again.
+ * the backend's `admit` answered, or a 403 (`store.binding`,
+ * `stream.forbidden`) (`body` is the response text when it is not JSON).
+ * Handed to `onError` once; the connection has stopped and retries nothing,
+ * and `bootstrap()` rejects with the refusal's code. Connect again, with other
+ * `headers`, to try again.
  */
 export class AdmissionRefused extends Error {
   readonly status: number;

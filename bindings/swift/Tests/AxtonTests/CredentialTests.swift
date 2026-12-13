@@ -59,6 +59,12 @@ final class Keychain: Sendable {
   /// The sync lane's handshake and a Query both answer 401 before the
   /// refresh completes: the application refreshes once, both requests then
   /// go through with the new credential, and the socket opens with it.
+  ///
+  /// Whether the core asks for one `refreshAuth` or two depends on when the
+  /// second 401 reaches it relative to the first refresh's end; either way
+  /// the host calls the application once (a second ask for a credential read
+  /// before that refresh succeeds without calling it). So the application's
+  /// calls are counted, not the effects.
   @Test func concurrentExpiriesShareOneRefresh() async throws {
     let backend = try Self.backend()
     let port = try await backend.start()
@@ -73,13 +79,13 @@ final class Keychain: Sendable {
     let query = Task {
       try await client.invokeQuery("Lookup", version: 1, arguments: [:], store: false) { try [Entry](jsonValue: $0) }
     }
-    try await eventually(10, "both lanes refused") { Self.expired(carrier) == 2 }
+    try await eventually(10, "both lanes refused, the application refreshing") {
+      Self.expired(carrier) == 2 && keychain.refreshes == 1
+    }
     keychain.gate.continuation.yield()
     #expect(try await within(10, "the query") { try await query.value } == [Entry(id: "e", text: "snapshot")])
     try await SocketTests.waitFor(.live, seen, "live with the new credential")
     #expect(keychain.refreshes == 1)
-    // The binding's broker merged both lanes' asks into one effect.
-    #expect(carrier.drained.filter { $0["operation"]?["kind"] == .string("refreshAuth") }.count == 1)
     #expect(backend.upgrades.allSatisfy(Keychain.authorised))
     await client.close()
     try await task.value("task to end")

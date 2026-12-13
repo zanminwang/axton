@@ -367,3 +367,47 @@ scenario(
   },
   { only: ["swift"], test: { todo: "AXTON-34 item 5: a failed socket never clears live" } },
 );
+
+/** What `promise` settled with, or "still waiting" after `ms`. */
+async function within(promise, ms) {
+  let timer;
+  const waiting = new Promise((resolve) => (timer = setTimeout(() => resolve("still waiting"), ms)));
+  try {
+    return await Promise.race([promise, waiting]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+/** The code `op` failed with within 10 s: never a wait for a refused connection. */
+async function refusal(driver, op) {
+  const answer = await within(driver.outcome(op), 10000);
+  return answer === "still waiting" ? answer : answer.ok ? "succeeded" : answer.error.code;
+}
+
+scenario(
+  "a refused Store: bootstrap throws the server's refusal instead of waiting",
+  [
+    ["a Stream that is not this user's", "stream.forbidden"],
+    ["again, at once", "stream.forbidden"],
+    ["a Store another user's session claimed", "store.binding"],
+  ],
+  async (c, record) => {
+    const x = await c.open(undefined, { stream: "User:other-user" });
+    record("a Stream that is not this user's", await refusal(x, "bootstrap"));
+    record("again, at once", await refusal(x, "bootstrap"));
+    // Connecting binds the file's Store to this user; its first pull is held,
+    // so nothing is loaded before the process ends.
+    const path = join(c.dir, "claimed.sqlite");
+    const stores = await c.backend.call("stores");
+    const pull = c.proxy.holdRequest((exchange) => exchange.path.endsWith("/sync/pull"));
+    const y = await c.open(undefined, { path });
+    // Never answered: the process is killed while it waits.
+    y.outcome("bootstrap").catch(() => {});
+    await pull.arrived;
+    await until(async () => (await c.backend.call("stores")) === stores + 1, "the Store bound");
+    await y.kill();
+    // Another user signs in on the same file.
+    const z = await c.open(undefined, { path, credentialFile: undefined, token: "other-user.1" });
+    record("a Store another user's session claimed", await refusal(z, "bootstrap"));
+  },
+);

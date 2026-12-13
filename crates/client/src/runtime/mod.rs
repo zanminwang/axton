@@ -275,6 +275,10 @@ impl<S: ClientStore + 'static> ClientRuntime<S> {
                 StoreReport::ActivePlans(self.client.cleanup_delivery(now)?)
             }
             StoreCommand::Snapshot => StoreReport::Snapshot(self.client.store_status()?),
+            StoreCommand::Refused { code, message } => {
+                self.refuse_bootstraps(code, message);
+                StoreReport::Obsolete
+            }
             StoreCommand::Freeze => match self.client.freeze_batch() {
                 Err(crate::Error::Terminal(message)) => StoreReport::Halted(message),
                 frozen => StoreReport::Frozen(frozen?),

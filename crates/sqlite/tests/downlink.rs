@@ -1206,11 +1206,150 @@ fn terminal_admission_refusal_cancels_control_without_auth_or_backoff() {
             ..
         }
     )));
-    assert!(control.jobs().is_empty());
+    // The one job left tells the runtime to fail what waits on Bootstrap.
+    let jobs = control.jobs();
+    assert_eq!(jobs.len(), 1);
+    assert!(matches!(
+        &jobs[0],
+        axton_client::sync::StoreCommand::Guarded { command, .. }
+            if matches!(&**command, axton_client::sync::StoreCommand::Refused { code, .. } if code == "connection.refused")
+    ));
     assert_eq!(
         serde_json::to_value(c.store_status().unwrap()).unwrap(),
         serde_json::to_value(status).unwrap()
     );
+}
+
+/// A 403 `store.binding` or `stream.forbidden` is a refusal too: the Store is
+/// bound elsewhere or the Stream is not this principal's. Its code comes from
+/// the body in the host's message. Any other 403 is retried.
+#[test]
+fn a_403_refuses_like_an_admission_refusal_but_a_refresh_403_does_not() {
+    use axton_client::{
+        runtime::{Diagnostic, EffectError, EffectOutcome, Event, Operation},
+        sync::{Control, StoreCommand},
+    };
+    let d = tempfile::tempdir().unwrap();
+    let mut c = client(&d.path().join("db"));
+    let status = c.store_status().unwrap();
+    let effect = |control: &mut Control, route: Option<&str>| {
+        control
+            .events()
+            .iter()
+            .find_map(|e| match e {
+                Event::Effect {
+                    effect_id,
+                    operation,
+                } if route
+                    .is_none_or(|r| serde_json::to_value(operation).unwrap()["route"] == r)
+                    && !matches!(operation, Operation::Timer { .. }) =>
+                {
+                    Some(effect_id.clone())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let forbidden = |message: &str| EffectOutcome {
+        ok: false,
+        value: None,
+        error: Some(EffectError {
+            message: message.into(),
+            status: Some(403),
+            retry: false,
+            refusal: None,
+        }),
+    };
+
+    let mut control = Control::new(status.clone());
+    control.connect().unwrap();
+    let id = effect(&mut control, Some("handshake"));
+    control
+        .receive(
+            &id,
+            forbidden("handshake failed: 403 {\"code\":\"store.binding\"}"),
+            1,
+        )
+        .unwrap();
+    let events = control.events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Report { diagnostic: Diagnostic::Refused { status: 403, body, .. } }
+            if body["code"] == "store.binding"
+    )));
+    assert!(!events.iter().any(|e| matches!(e, Event::Effect { .. })));
+    let jobs = control.jobs();
+    assert!(matches!(
+        &jobs[..],
+        [StoreCommand::Guarded { command, .. }]
+            if matches!(&**command, StoreCommand::Refused { code, .. } if code == "store.binding")
+    ));
+
+    // An application's own 403 is retried.
+    let mut control = Control::new(status.clone());
+    control.connect().unwrap();
+    let id = effect(&mut control, Some("handshake"));
+    control
+        .receive(
+            &id,
+            forbidden("handshake failed: 403 {\"code\":\"client.owner_mismatch\"}"),
+            1,
+        )
+        .unwrap();
+    let events = control.events();
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        Event::Report {
+            diagnostic: Diagnostic::Refused { .. }
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Effect {
+            operation: Operation::Timer { .. },
+            ..
+        }
+    )));
+
+    // A refresh the application's provider refused with 403 is retried.
+    let mut control = Control::new(status);
+    control.set_refresh_auth(true);
+    control.connect().unwrap();
+    let id = effect(&mut control, Some("handshake"));
+    control
+        .receive(
+            &id,
+            EffectOutcome {
+                ok: false,
+                value: None,
+                error: Some(EffectError {
+                    message: "authentication expired".into(),
+                    status: Some(401),
+                    retry: false,
+                    refusal: None,
+                }),
+            },
+            1,
+        )
+        .unwrap();
+    let refresh = effect(&mut control, None);
+    control
+        .receive(&refresh, forbidden("credential refused (403)"), 2)
+        .unwrap();
+    let events = control.events();
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        Event::Report {
+            diagnostic: Diagnostic::Refused { .. }
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Effect {
+            operation: Operation::Timer { .. },
+            ..
+        }
+    )));
 }
 
 #[test]

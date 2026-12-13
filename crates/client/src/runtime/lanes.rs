@@ -30,6 +30,7 @@ impl<S: ClientStore + 'static> ClientRuntime<S> {
             refreshing: None,
             waiters: vec![],
         });
+        self.connection_restored();
         self.prerequisites.wake();
         Ok(Value::Null)
     }

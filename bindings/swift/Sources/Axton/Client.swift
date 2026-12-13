@@ -44,6 +44,11 @@ public final class Client: Sendable {
 
   /// Open the Store at `file`, creating it if absent. Works offline. With a
   /// `connection`, connects before returning; if that fails the client is closed.
+  /// `stream` is compared exactly, by the server and by the application's
+  /// own authorization, so a UUID in it must be in the lowercase form every
+  /// other runtime writes: `"User:\(id.uuidString.lowercased())"`, not
+  /// `"User:\(id)"`. A Stream with uppercase UUID text is refused with
+  /// `.invalidArgument` before anything is opened.
   /// `onReport` receives background failures: once per report, in order, off
   /// the main actor, for the client's whole life.
   public static func open(
@@ -68,6 +73,7 @@ public final class Client: Sendable {
     prerequisites: [String: PrerequisiteHandler],
     onReport: (@Sendable (ClientReport) -> Void)?
   ) async throws -> Client {
+    try checkStream(stream)
     let parsedSchema: JSONValue
     do {
       parsedSchema = try JSONValue.parse(schema.json)
@@ -174,11 +180,17 @@ public final class Client: Sendable {
   ///
   /// Sends `streamSubscribe` and then `streamBootstrap` for the identity it
   /// answered, as Dart does. The runtime runs the load over the connection
-  /// and answers when its run completes; offline it waits, with no timeout.
+  /// and answers when its run completes; offline, and while the connection
+  /// retries a failure, it waits, with no timeout.
   /// Throws `AxtonError`: `.bootstrapSuperseded` when a later run replaced
   /// the one this call waited for, `.subscriptionClosed` when `resetStore`
   /// closed the registration, `.clientClosed`, or the stored failure's own
-  /// code. Cancelling the caller stops the wait; the load continues.
+  /// code. When the server refuses the connection (`.admissionRefused` is
+  /// reported and the connection stops) it throws the refusal's code:
+  /// `.storeBinding` (the Store belongs to another user or Stream),
+  /// `.streamForbidden`, an admission body's `code`, or `.connectionRefused`;
+  /// until `connect` is called again, every call throws it at once.
+  /// Cancelling the caller stops the wait; the load continues.
   public func bootstrap() async throws {
     try admit()
     let stream = bridge.stream
@@ -447,8 +459,11 @@ extension Client: MutationSubmitting {
 
 /// Something the client could not handle silently. Sync continues unless stated.
 public enum ClientReport: Sendable {
-  /// The backend's `admit` refused this client. The connection has stopped
-  /// and retries nothing; connect again to try again.
+  /// The server refused this client: the backend's `admit` (any status), or
+  /// a 403 - `store.binding` when the Store belongs to another user or
+  /// Stream, `stream.forbidden` when the Stream is not the user's. The
+  /// connection has stopped and retries nothing, and `bootstrap()` throws the
+  /// refusal; connect again to try again. Queued Mutations stay queued.
   case admissionRefused(status: Int, body: JSONValue, message: String)
   /// A queued Mutation no longer replays over newer server state. It stays queued.
   case diverged(DivergedRecord)
@@ -466,6 +481,23 @@ public struct DivergedRecord: Sendable, Hashable {
   /// The queued Mutation whose replay failed.
   public let ordinal: Int?
   public let detail: JSONValue
+}
+
+/// Refuse a Stream name that spells a UUID in uppercase. Nothing changes the
+/// case of a Stream: the server compares it exactly, and so does the
+/// application's authorization (`stream === "User:" + viewer`). Every other
+/// runtime writes UUIDs in lowercase (RFC 9562; the core stores `uuid` fields
+/// so), but `UUID.uuidString` and `"\(uuid)"` are uppercase, and the server
+/// would answer such a Stream 403. Rewriting the name would bind the Store to
+/// a Stream the caller did not name, so it is refused instead.
+func checkStream(_ stream: String) throws {
+  let uuid = #/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/#
+  for match in stream.matches(of: uuid) where match.output.contains(where: \.isUppercase) {
+    throw AxtonError(
+      .invalidArgument,
+      message: "Stream \"\(stream)\" spells a UUID in uppercase (\(match.output)); "
+        + "Streams are compared exactly and UUIDs are lowercase: use uuid.uuidString.lowercased()")
+  }
 }
 
 /// Who sends a `bootstrap()` call's `streamBootstrap`: the caller, or the

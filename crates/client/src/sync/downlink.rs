@@ -25,6 +25,35 @@ enum Flight {
 /// request was sent this long after the acknowledgement: the pull and push a
 /// reconnect sends at once must keep backing off however slowly they fail.
 const HEALTHY_SOCKET_MS: u64 = 5_000;
+/// The code of a refusal whose body names none.
+pub const CONNECTION_REFUSED: &str = "connection.refused";
+/// The server's 403 codes that no retry with this Store and this credential
+/// can change: the Store is bound to another principal or Stream, or the
+/// Stream is not this principal's. Any other 403 (an application's own
+/// refusal, such as an owner check in a handler) is retried.
+const TERMINAL_403: [&str; 2] = ["store.binding", "stream.forbidden"];
+/// The body of a refusal that stops the connection, or `None` for a failure
+/// that is retried. A refusal is an admission refusal (`axton-admission:
+/// refused`, its body as `refusal`), or a 403 on any lane whose body's `code`
+/// is one of [`TERMINAL_403`]. A 403's body is the text after the status in
+/// the host's message, `<route> failed: <status> <body>`, which every host
+/// writes. A credential refresh's failure is never a refusal.
+fn refusal_body(error: &crate::runtime::EffectError, flight: &Flight) -> Option<serde_json::Value> {
+    let parse = |text: &str| {
+        serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.into()))
+    };
+    let status = error.status?;
+    if let Some(body) = &error.refusal {
+        return Some(parse(body));
+    }
+    if status != 403 || matches!(flight, Flight::Refresh) {
+        return None;
+    }
+    let (_, text) = error.message.split_once("failed: 403 ")?;
+    let body = parse(text);
+    let code = body.get("code").and_then(serde_json::Value::as_str)?;
+    TERMINAL_403.contains(&code).then_some(body)
+}
 pub struct Control {
     context: wire::RequestContext,
     status: StoreStatus,
@@ -230,16 +259,27 @@ impl Control {
         }
         if !outcome.ok {
             if let Some(error) = &outcome.error
-                && let (Some(status), Some(body)) = (error.status, &error.refusal)
+                && let Some(body) = refusal_body(error, &flight)
             {
+                let status = error.status.unwrap_or_default();
+                let code = body
+                    .get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(CONNECTION_REFUSED)
+                    .to_string();
                 let diagnostic = Diagnostic::Refused {
                     message: error.message.clone(),
                     status,
-                    body: serde_json::from_str(body)
-                        .unwrap_or_else(|_| serde_json::Value::String(body.clone())),
+                    body,
                 };
                 self.stop();
                 self.events.push(Event::Report { diagnostic });
+                // After `stop`, so it is the one job left: the runtime fails
+                // what waits on this connection's Bootstrap with the refusal.
+                self.jobs.push_back(StoreCommand::Refused {
+                    code,
+                    message: error.message.clone(),
+                });
                 return Ok(());
             }
             if outcome

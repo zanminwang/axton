@@ -37,6 +37,12 @@ pub enum StoreCommand {
     Cleanup(u64),
     Snapshot,
     Needs,
+    /// A refusal stopped the connection: what waits on its Bootstrap fails
+    /// with `code` until the next `connect`. Commits nothing.
+    Refused {
+        code: String,
+        message: String,
+    },
 }
 pub enum StoreReport {
     Guarded {

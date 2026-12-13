@@ -110,6 +110,25 @@ func expectCallError<T: Sendable>(
     await first.close()
   }
 
+  /// `"User:\(uuid)"` is uppercase, and the server would answer that Stream
+  /// 403: the mistake is refused at open, before any file exists. Lowercase
+  /// UUID text and uppercase letters that are not a UUID are fine.
+  @Test func aStreamSpellingAUUIDInUppercaseIsRefusedBeforeOpening() async throws {
+    let directory = try TemporaryDirectory()
+    defer { directory.remove() }
+    let id = UUID(uuidString: "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D")!
+    for stream in ["User:\(id)", "User:\(id.uuidString)", "Pair:\(id.uuidString.lowercased())/\(id)"] {
+      await expectAxtonError(.invalidArgument) {
+        try await Client.open(at: directory.file(), schema: entrySchema, stream: stream)
+      }
+      #expect(!FileManager.default.fileExists(atPath: directory.file().path))
+    }
+    for (index, stream) in ["User:\(id.uuidString.lowercased())", "Team:Design", "User:ABCDEF"].enumerated() {
+      let client = try await Client.open(at: directory.file("\(index).db"), schema: entrySchema, stream: stream)
+      await client.close()
+    }
+  }
+
   @Test func aFailedOpenThrowsTheRuntimesReasonAndReleasesTheFile() async throws {
     let directory = try TemporaryDirectory()
     defer { directory.remove() }

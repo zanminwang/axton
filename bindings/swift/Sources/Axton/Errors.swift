@@ -12,6 +12,13 @@ public struct AxtonError: Error, Sendable, Hashable, CustomStringConvertible {
     public static let transactionClosed: Code = "transaction_closed"
     public static let subscriptionClosed: Code = "subscription.closed"
     public static let bootstrapSuperseded: Code = "bootstrap.superseded"
+    /// The server refused the connection: the Store belongs to another user
+    /// or Stream (`bootstrap()` while the connection is stopped by it).
+    public static let storeBinding: Code = "store.binding"
+    /// The server refused the connection: the Stream is not the signed-in user's.
+    public static let streamForbidden: Code = "stream.forbidden"
+    /// The server refused the connection and named no code.
+    public static let connectionRefused: Code = "connection.refused"
     /// Swift-side: a value did not have the shape its type decodes.
     public static let invalidRecord: Code = "invalid_record"
     /// Swift-side: an argument the wire cannot express, or a reserved header.

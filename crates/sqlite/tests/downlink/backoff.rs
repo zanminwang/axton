@@ -508,6 +508,21 @@ impl Server {
         self.retry()
     }
 
+    /// After three failed handshakes the socket is admitted, a local write is
+    /// pushed `after` milliseconds later, and the push fails a minute later.
+    fn push_sent_after_ack_fails(&mut self, after: u64) -> Vec<u64> {
+        let mut delays = self.outage(3);
+        self.handshake_ok();
+        self.socket_admitted();
+        self.wait(after);
+        self.local_write();
+        let (push, _) = self.take_http(HttpRoute::Push);
+        self.wait(60_000);
+        self.fail(&push, "push unavailable");
+        delays.push(self.retry());
+        delays
+    }
+
     /// A local write: the client freezes and pushes it.
     fn local_write(&mut self) {
         let call = self
@@ -582,6 +597,19 @@ fn retry_delay_scenario_matrix() {
         delays.push(s.socket_ends_after_admitted(100));
         delays
     };
+    // The 5 s boundary on both paths, after an outage of three failures.
+    let socket_ends_just_before: Run = |s| {
+        let mut delays = s.outage(3);
+        delays.push(s.socket_ends_after(4_999));
+        delays
+    };
+    let socket_ends_at: Run = |s| {
+        let mut delays = s.outage(3);
+        delays.push(s.socket_ends_after(5_000));
+        delays
+    };
+    let push_sent_just_before: Run = |s| s.push_sent_after_ack_fails(4_999);
+    let push_sent_at: Run = |s| s.push_sent_after_ack_fails(5_000);
     let idle_normal_closes: Run = |s| (0..6).map(|_| s.socket_ends_after(10 * 60_000)).collect();
     let clock_stepped_back: Run = |s| {
         s.wait(HOUR);
@@ -655,6 +683,13 @@ fn retry_delay_scenario_matrix() {
             climbing(8),
         ),
         (
+            "5c row 5 with the closed event",
+            0,
+            false,
+            dropped_after_ack,
+            climbing(8),
+        ),
+        (
             "5b socket never acknowledged, times out",
             0,
             true,
@@ -669,11 +704,53 @@ fn retry_delay_scenario_matrix() {
             with(climbing(8), 500),
         ),
         (
+            "6a push sent 4,999 ms after the ack fails",
+            0,
+            true,
+            push_sent_just_before,
+            climbing(4),
+        ),
+        (
+            "6b push sent 5,000 ms after the ack fails",
+            0,
+            true,
+            push_sent_at,
+            vec![500, 1000, 2000, 500],
+        ),
+        (
             "7 outage, recovered, real success, next failure",
             5,
             true,
             recovered_success_then_failure,
             with(climbing(8), 500),
+        ),
+        (
+            "8a socket ends 4,999 ms after its ack",
+            0,
+            true,
+            socket_ends_just_before,
+            climbing(4),
+        ),
+        (
+            "8b socket ends 5,000 ms after its ack",
+            0,
+            true,
+            socket_ends_at,
+            vec![500, 1000, 2000, 500],
+        ),
+        (
+            "8c row 8a with the closed event",
+            0,
+            false,
+            socket_ends_just_before,
+            climbing(4),
+        ),
+        (
+            "8d row 8b with the closed event",
+            0,
+            false,
+            socket_ends_at,
+            vec![500, 1000, 2000, 500],
         ),
         (
             "8 idle, normal 10-minute closes",

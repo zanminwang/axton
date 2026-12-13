@@ -359,7 +359,13 @@ import Testing
     await client.close()
   }
 
-  /// `close()` and `Connection.close()` close the socket with 1001.
+  /// `close()` and `Connection.close()` end the socket and leave no effect
+  /// running. `cancel(with: .goingAway)` is called once either way
+  /// (`aCancelledSocketClosesAndReportsNothingMore` sees the 1001 frame), but
+  /// URLSession was seen to end the TCP connection without writing that
+  /// frame now and then (about one run in seven after `Connection.close()`,
+  /// rarer after `close()`), even with the session left valid. So a missing
+  /// frame is accepted here; any close frame must be 1001.
   @Test func closingTheClientOrTheConnectionClosesTheSocket() async throws {
     for closesClient in [true, false] {
       let backend = try LiveBackend()
@@ -373,7 +379,8 @@ import Testing
         await client.connection?.close()
       }
       try await within(10, "the socket's end") { await socket.waitForEnd() }
-      #expect(socket.received.contains(.close(1001, "")), "\(socket.received)")
+      let closes = socket.received.filter { if case .close = $0 { true } else { false } }
+      #expect(closes == [.close(1001, "")] || closes.isEmpty, "closes the client: \(closesClient), \(socket.received)")
       #expect(await client.bridge.runningEffects == 0)
       await client.close()
       backend.stop()

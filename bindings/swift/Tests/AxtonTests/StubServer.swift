@@ -237,7 +237,9 @@ final class ServerSocket: Sendable {
     connection.cancel()
   }
 
-  private func read(_ buffer: Data) {
+  /// Handle every whole frame in `buffer`; then, unless the connection
+  /// already ended (`last`) or a close frame did, read more.
+  private func read(_ buffer: Data, last: Bool = false) {
     var buffer = buffer
     while let (frame, used) = Self.frame(buffer) {
       buffer = Data(buffer.dropFirst(used))
@@ -260,16 +262,14 @@ final class ServerSocket: Sendable {
       default: break
       }
     }
+    if last { return finish() }
     let rest = buffer
     connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) {
       [self] data, _, complete, error in
       var next = rest
       if let data { next.append(data) }
-      if complete || error != nil {
-        finish()
-        return
-      }
-      read(next)
+      // The last bytes can carry a frame, the client's close among them.
+      read(next, last: complete || error != nil)
     }
   }
 

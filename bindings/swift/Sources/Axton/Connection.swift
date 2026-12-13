@@ -133,7 +133,7 @@ final class WeakReference<Target: AnyObject & Sendable>: Sendable {
 /// which no Swift `catch` stops. So a request is created and started under
 /// the same lock that `invalidate()` sets its flag under: one that comes
 /// later fails as cancelled, and one that came first is cancelled by
-/// `invalidateAndCancel()`. Effect tasks may outlive the bridge and the
+/// `invalidate()`. Effect tasks may outlive the bridge and the
 /// connection (a token call still running, say); they never touch the
 /// `URLSession` directly.
 final class HTTPSession: Sendable {
@@ -158,14 +158,29 @@ final class HTTPSession: Sendable {
     }
   }
 
-  /// End the session: requests in flight are cancelled, later ones refused.
-  /// Idempotent.
+  /// End the session: requests in flight are cancelled, sockets closed with
+  /// 1001, later ones refused. Idempotent.
+  ///
+  /// Not `invalidateAndCancel()`: it can abort a socket before the close
+  /// frame its `cancel(with:reason:)` queued is written. Every task is
+  /// cancelled here instead, and the session ends once they finished.
   func invalidate() {
     let first = invalidated.withLock { invalidated in
       defer { invalidated = true }
       return !invalidated
     }
-    if first { session.invalidateAndCancel() }
+    guard first else { return }
+    session.getAllTasks { [session] tasks in
+      for task in tasks {
+        if let socket = task as? URLSessionWebSocketTask {
+          // A socket closing already (its effect was cancelled) is left to finish.
+          if socket.state == .running { socket.cancel(with: .goingAway, reason: nil) }
+        } else {
+          task.cancel()
+        }
+      }
+      session.finishTasksAndInvalidate()
+    }
   }
 
   /// Send `request`. Cancelling the calling task cancels it. Throws

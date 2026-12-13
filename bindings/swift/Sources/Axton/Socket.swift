@@ -90,10 +90,12 @@ final class LiveSocket: NSObject, URLSessionWebSocketDelegate, Sendable {
   /// Close the socket and stop delivering. Idempotent.
   func cancel() {
     let (task, waiter) = state.withLock { state in
+      // Close once: a second `cancel(with:reason:)` can abort the close.
+      let task = state.cancelled ? nil : state.task
       state.cancelled = true
       state.ended = true
       state.items.removeAll()
-      return (state.task, state.waiter.take())
+      return (task, state.waiter.take())
     }
     waiter?.resume(returning: nil)
     task?.cancel(with: .goingAway, reason: nil)
@@ -127,7 +129,7 @@ final class LiveSocket: NSObject, URLSessionWebSocketDelegate, Sendable {
     }
     do {
       while true {
-        let message = try await task.receive()
+        let message = try await Self.receive(task)
         opened(task)
         switch message {
         case .string(let text): received(text, task)
@@ -148,6 +150,19 @@ final class LiveSocket: NSObject, URLSessionWebSocketDelegate, Sendable {
       let outcome = Self.ending(task, error: error, opened: opened)
       if outcome.status == 401, outcome.refusal == nil { transport.credentials.refused(epoch) }
       enqueue(.end(outcome))
+    }
+  }
+
+  /// The next message, through the completion-handler API. The async
+  /// `receive()` answers Swift task cancellation with a plain `cancel()`,
+  /// which aborts the connection before the close frame that
+  /// `cancel(with:reason:)` queued is written; the socket is only ever
+  /// closed with a code here.
+  private static func receive(_ task: URLSessionWebSocketTask) async throws
+    -> URLSessionWebSocketTask.Message
+  {
+    try await withCheckedThrowingContinuation { continuation in
+      task.receive { continuation.resume(with: $0) }
     }
   }
 

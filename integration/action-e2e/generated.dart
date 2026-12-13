@@ -5,7 +5,7 @@ import 'package:axton/axton.dart';
 export 'package:axton/axton.dart' show AxtonDiagnostics, AxtonTraceRecord, RuntimeConnection, SyncServer, AdmissionRefused, Call, CallOutcome, CallSuccess, CallFailure, CallStatus, CallError, StoreConnection, BootstrapStatus, BootstrapPhase, BootstrapError, BootstrapFailedException, ClientClosedException, PrerequisiteRetry, PrerequisiteHandler, AxtonDateTime, RefusedAct, FailedAct, FailedTask, SubmittedAct, ActOperation;
 class Present<T> { final T value; const Present(this.value); }
 abstract interface class _DartActionRecord { Map<String,dynamic> toRecord(); }
-final Map<String,dynamic> schema = jsonDecode('{"actions":[{"input":{"enums":[{"name":"Mood","values":["calm","busy"]}],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"uuid"}},{"name":"body","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"mood","nullable":false,"type":{"kind":"enum","name":"Mood"}},{"name":"createdAt","nullable":false,"type":{"kind":"scalar","name":"dateTime"}},{"name":"tag","nullable":true,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Note"}]},"inputs":[{"cardinality":"single","kind":"model","model":"Note","name":"note","operation":"create"}],"kind":"mutation","name":"AddNote","outputEnums":[],"outputs":[{"cardinality":"single","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"uuid"}}],"kind":"identity","model":"Note"},"kind":"model","model":"Note","modelReadVersion":1,"name":"saved","source":"handlerIdentity"}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Todo"}]},"inputs":[{"cardinality":"single","kind":"model","model":"Todo","name":"todo","operation":"create"}],"kind":"mutation","name":"AddTodo","outputEnums":[],"outputs":[],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Todo"}]},"inputs":[{"allowedPatchFields":["title"],"cardinality":"single","kind":"model","model":"Todo","name":"todo","operation":"update"},{"cardinality":"single","kind":"value","list":false,"name":"note","nullable":false,"required":true,"type":{"kind":"scalar","name":"uuid"}},{"cardinality":"single","kind":"value","list":false,"name":"body","nullable":false,"required":true,"type":{"kind":"scalar","name":"string"}}],"kind":"mutation","name":"AnnotateTodo","outputEnums":[],"outputs":[],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[]},"inputs":[],"kind":"query","name":"CountTodos","outputEnums":[],"outputs":[{"cardinality":"single","kind":"value","name":"count","source":"handlerValue","type":{"kind":"scalar","name":"int"}}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Todo"}]},"inputs":[{"cardinality":"single","kind":"model","model":"Todo","name":"todo","operation":"delete"}],"kind":"mutation","name":"DeleteTodo","outputEnums":[],"outputs":[],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Todo"}]},"inputs":[{"allowedPatchFields":["title"],"cardinality":"single","kind":"model","model":"Todo","name":"todo","operation":"update"},{"cardinality":"single","kind":"value","list":false,"name":"shown","nullable":false,"required":true,"type":{"kind":"scalar","name":"string"}}],"kind":"mutation","name":"EditAndShow","outputEnums":[],"outputs":[{"cardinality":"single","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"todo","source":"handlerIdentity"}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"body","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Entry"},{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"entryId","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"url","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Media"},{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"entryId","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"journal","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"position","nullable":false,"type":{"kind":"scalar","name":"int"}}],"identity":["id"],"name":"Placement"}]},"inputs":[{"cardinality":"single","kind":"model","model":"Entry","name":"entry","operation":"create"},{"cardinality":"list","kind":"model","model":"Media","name":"media","operation":"create"},{"cardinality":"single","kind":"model","model":"Placement","name":"placement","operation":"create"}],"kind":"mutation","name":"PublishEntry","outputEnums":[],"outputs":[],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"uuid"}},{"name":"createdAt","nullable":false,"type":{"kind":"scalar","name":"dateTime"}}],"identity":["id"],"name":"Note"}]},"inputs":[{"allowedPatchFields":["createdAt"],"cardinality":"optional","kind":"model","model":"Note","name":"note","operation":"update"},{"cardinality":"single","kind":"value","list":false,"name":"at","nullable":false,"required":true,"type":{"kind":"scalar","name":"dateTime"}}],"kind":"mutation","name":"Restamp","outputEnums":[],"outputs":[{"cardinality":"single","kind":"value","name":"at","source":"handlerValue","type":{"kind":"scalar","name":"dateTime"}}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[]},"inputs":[{"cardinality":"single","kind":"value","list":false,"name":"query","nullable":false,"required":true,"type":{"kind":"scalar","name":"string"}},{"cardinality":"single","kind":"value","list":false,"name":"title","nullable":false,"required":true,"type":{"kind":"scalar","name":"string"}}],"kind":"mutation","name":"RetitleTodos","outputEnums":[],"outputs":[{"cardinality":"list","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"todos","source":"handlerIdentity"},{"cardinality":"optional","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"first","source":"handlerIdentity"}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[]},"inputs":[{"cardinality":"single","kind":"value","list":false,"name":"query","nullable":true,"required":true,"type":{"kind":"scalar","name":"string"}}],"kind":"mutation","name":"SearchTodos","outputEnums":[],"outputs":[{"cardinality":"list","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"todos","source":"handlerIdentity"},{"cardinality":"optional","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"first","source":"handlerIdentity"},{"cardinality":"single","kind":"value","name":"count","source":"handlerValue","type":{"kind":"scalar","name":"int"}},{"cardinality":"list","kind":"value","name":"labels","source":"handlerValue","type":{"kind":"scalar","name":"string"}},{"cardinality":"optional","kind":"value","name":"hint","source":"handlerValue","type":{"kind":"scalar","name":"string"}}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[]},"inputs":[{"cardinality":"single","kind":"value","list":false,"name":"query","nullable":true,"required":true,"type":{"kind":"scalar","name":"string"}}],"kind":"query","name":"SearchTodos","outputEnums":[],"outputs":[{"cardinality":"list","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"todos","source":"handlerIdentity"},{"cardinality":"optional","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"first","source":"handlerIdentity"},{"cardinality":"single","kind":"value","name":"count","source":"handlerValue","type":{"kind":"scalar","name":"int"}},{"cardinality":"list","kind":"value","name":"labels","source":"handlerValue","type":{"kind":"scalar","name":"string"}},{"cardinality":"optional","kind":"value","name":"hint","source":"handlerValue","type":{"kind":"scalar","name":"string"}}],"prerequisites":[],"requirements":[],"sequence":null,"version":2},{"input":{"enums":[],"models":[]},"inputs":[{"cardinality":"single","kind":"value","list":false,"name":"to","nullable":false,"required":true,"type":{"kind":"scalar","name":"string"}},{"cardinality":"single","kind":"value","list":false,"name":"subject","nullable":false,"required":true,"type":{"kind":"scalar","name":"string"}},{"cardinality":"single","kind":"value","list":false,"name":"body","nullable":false,"required":true,"type":{"kind":"scalar","name":"string"}}],"kind":"mutation","name":"SendEmail","outputEnums":[],"outputs":[{"cardinality":"single","kind":"value","name":"messageId","source":"handlerValue","type":{"kind":"scalar","name":"string"}}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[]},"inputs":[{"cardinality":"single","kind":"value","list":false,"name":"query","nullable":true,"required":true,"type":{"kind":"scalar","name":"string"}}],"kind":"query","name":"TodoPage","outputEnums":[],"outputs":[{"cardinality":"list","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"todos","source":"handlerIdentity"},{"cardinality":"single","kind":"value","name":"count","source":"handlerValue","type":{"kind":"scalar","name":"int"}},{"cardinality":"single","kind":"value","name":"asOf","source":"handlerValue","type":{"kind":"scalar","name":"dateTime"}},{"cardinality":"optional","kind":"value","name":"next","source":"handlerValue","type":{"kind":"scalar","name":"string"}}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Todo"}]},"inputs":[{"allowedPatchFields":["title"],"cardinality":"single","kind":"model","model":"Todo","name":"todo","operation":"update"}],"kind":"mutation","name":"UpdateTodo","outputEnums":[],"outputs":[],"prerequisites":[],"requirements":[],"sequence":null,"version":1}],"clientPolicies":[],"enums":[{"name":"Mood","values":["calm","busy"]}],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Todo","relations":[],"unique":[],"version":1},{"fields":[{"createDefault":{"kind":"uuid"},"name":"id","nullable":false,"type":{"kind":"scalar","name":"uuid"}},{"createDefault":{"kind":"literal","value":""},"name":"body","nullable":false,"type":{"kind":"scalar","name":"string"}},{"createDefault":{"kind":"literal","value":"calm"},"name":"mood","nullable":false,"type":{"kind":"enum","name":"Mood"}},{"createDefault":{"kind":"now"},"name":"createdAt","nullable":false,"type":{"kind":"scalar","name":"dateTime"}},{"createDefault":{"kind":"literal","value":"inbox"},"name":"tag","nullable":true,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Note","relations":[],"unique":[],"version":1},{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"body","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Entry","relations":[],"unique":[],"version":1},{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"entryId","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"url","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Media","relations":[],"unique":[],"version":1},{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"entryId","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"journal","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"position","nullable":false,"type":{"kind":"scalar","name":"int"}}],"identity":["id"],"name":"Placement","relations":[],"unique":[],"version":1}],"prerequisites":[],"requirements":[],"resultModels":[{"enums":[],"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"body","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Entry","version":1},{"enums":[],"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"entryId","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"url","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Media","version":1},{"enums":[{"name":"Mood","values":["calm","busy"]}],"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"uuid"}},{"name":"body","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"mood","nullable":false,"type":{"kind":"enum","name":"Mood"}},{"name":"createdAt","nullable":false,"type":{"kind":"scalar","name":"dateTime"}},{"name":"tag","nullable":true,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Note","version":1},{"enums":[],"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"entryId","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"journal","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"position","nullable":false,"type":{"kind":"scalar","name":"int"}}],"identity":["id"],"name":"Placement","version":1},{"enums":[],"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Todo","version":1}]}') as Map<String,dynamic>;
+final Map<String,dynamic> schema = jsonDecode('{"actions":[{"input":{"enums":[{"name":"Mood","values":["calm","busy"]}],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"uuid"}},{"name":"body","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"mood","nullable":false,"type":{"kind":"enum","name":"Mood"}},{"name":"createdAt","nullable":false,"type":{"kind":"scalar","name":"dateTime"}},{"name":"tag","nullable":true,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Note"}]},"inputs":[{"cardinality":"single","kind":"model","model":"Note","name":"note","operation":"create"}],"kind":"mutation","name":"AddNote","outputEnums":[],"outputs":[{"cardinality":"single","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"uuid"}}],"kind":"identity","model":"Note"},"kind":"model","model":"Note","modelReadVersion":1,"name":"saved","source":"handlerIdentity"}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Todo"}]},"inputs":[{"cardinality":"single","kind":"model","model":"Todo","name":"todo","operation":"create"}],"kind":"mutation","name":"AddTodo","outputEnums":[],"outputs":[],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Todo"}]},"inputs":[{"allowedPatchFields":["title"],"cardinality":"single","kind":"model","model":"Todo","name":"todo","operation":"update"},{"cardinality":"single","kind":"value","list":false,"name":"note","nullable":false,"required":true,"type":{"kind":"scalar","name":"uuid"}},{"cardinality":"single","kind":"value","list":false,"name":"body","nullable":false,"required":true,"type":{"kind":"scalar","name":"string"}}],"kind":"mutation","name":"AnnotateTodo","outputEnums":[],"outputs":[],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[]},"inputs":[],"kind":"query","name":"CountTodos","outputEnums":[],"outputs":[{"cardinality":"single","kind":"value","name":"count","source":"handlerValue","type":{"kind":"scalar","name":"int"}}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Todo"}]},"inputs":[{"cardinality":"single","kind":"model","model":"Todo","name":"todo","operation":"delete"}],"kind":"mutation","name":"DeleteTodo","outputEnums":[],"outputs":[],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Todo"}]},"inputs":[{"allowedPatchFields":["title"],"cardinality":"single","kind":"model","model":"Todo","name":"todo","operation":"update"},{"cardinality":"single","kind":"value","list":false,"name":"shown","nullable":false,"required":true,"type":{"kind":"scalar","name":"string"}}],"kind":"mutation","name":"EditAndShow","outputEnums":[],"outputs":[{"cardinality":"single","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"todo","source":"handlerIdentity"}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"x","nullable":false,"type":{"kind":"scalar","name":"float"}},{"name":"ys","nullable":false,"type":{"element":{"kind":"scalar","name":"float"},"kind":"list"}}],"identity":["id"],"name":"Pin"}]},"inputs":[{"allowedPatchFields":["x","ys"],"cardinality":"single","kind":"model","model":"Pin","name":"pin","operation":"update"}],"kind":"mutation","name":"MovePin","outputEnums":[],"outputs":[{"cardinality":"single","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Pin"},"kind":"model","model":"Pin","modelReadVersion":1,"name":"pin","source":"handlerIdentity"}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"x","nullable":false,"type":{"kind":"scalar","name":"float"}},{"name":"ys","nullable":false,"type":{"element":{"kind":"scalar","name":"float"},"kind":"list"}}],"identity":["id"],"name":"Pin"}]},"inputs":[{"cardinality":"single","kind":"model","model":"Pin","name":"pin","operation":"create"},{"cardinality":"single","kind":"value","list":false,"name":"at","nullable":false,"required":true,"type":{"kind":"scalar","name":"float"}}],"kind":"mutation","name":"PlacePin","outputEnums":[],"outputs":[{"cardinality":"single","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Pin"},"kind":"model","model":"Pin","modelReadVersion":1,"name":"pin","source":"handlerIdentity"},{"cardinality":"single","kind":"value","name":"at","source":"handlerValue","type":{"kind":"scalar","name":"float"}}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"body","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Entry"},{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"entryId","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"url","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Media"},{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"entryId","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"journal","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"position","nullable":false,"type":{"kind":"scalar","name":"int"}}],"identity":["id"],"name":"Placement"}]},"inputs":[{"cardinality":"single","kind":"model","model":"Entry","name":"entry","operation":"create"},{"cardinality":"list","kind":"model","model":"Media","name":"media","operation":"create"},{"cardinality":"single","kind":"model","model":"Placement","name":"placement","operation":"create"}],"kind":"mutation","name":"PublishEntry","outputEnums":[],"outputs":[],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"uuid"}},{"name":"createdAt","nullable":false,"type":{"kind":"scalar","name":"dateTime"}}],"identity":["id"],"name":"Note"}]},"inputs":[{"allowedPatchFields":["createdAt"],"cardinality":"optional","kind":"model","model":"Note","name":"note","operation":"update"},{"cardinality":"single","kind":"value","list":false,"name":"at","nullable":false,"required":true,"type":{"kind":"scalar","name":"dateTime"}}],"kind":"mutation","name":"Restamp","outputEnums":[],"outputs":[{"cardinality":"single","kind":"value","name":"at","source":"handlerValue","type":{"kind":"scalar","name":"dateTime"}}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[]},"inputs":[{"cardinality":"single","kind":"value","list":false,"name":"query","nullable":false,"required":true,"type":{"kind":"scalar","name":"string"}},{"cardinality":"single","kind":"value","list":false,"name":"title","nullable":false,"required":true,"type":{"kind":"scalar","name":"string"}}],"kind":"mutation","name":"RetitleTodos","outputEnums":[],"outputs":[{"cardinality":"list","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"todos","source":"handlerIdentity"},{"cardinality":"optional","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"first","source":"handlerIdentity"}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[]},"inputs":[{"cardinality":"single","kind":"value","list":false,"name":"query","nullable":true,"required":true,"type":{"kind":"scalar","name":"string"}}],"kind":"mutation","name":"SearchTodos","outputEnums":[],"outputs":[{"cardinality":"list","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"todos","source":"handlerIdentity"},{"cardinality":"optional","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"first","source":"handlerIdentity"},{"cardinality":"single","kind":"value","name":"count","source":"handlerValue","type":{"kind":"scalar","name":"int"}},{"cardinality":"list","kind":"value","name":"labels","source":"handlerValue","type":{"kind":"scalar","name":"string"}},{"cardinality":"optional","kind":"value","name":"hint","source":"handlerValue","type":{"kind":"scalar","name":"string"}}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[]},"inputs":[{"cardinality":"single","kind":"value","list":false,"name":"query","nullable":true,"required":true,"type":{"kind":"scalar","name":"string"}}],"kind":"query","name":"SearchTodos","outputEnums":[],"outputs":[{"cardinality":"list","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"todos","source":"handlerIdentity"},{"cardinality":"optional","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"first","source":"handlerIdentity"},{"cardinality":"single","kind":"value","name":"count","source":"handlerValue","type":{"kind":"scalar","name":"int"}},{"cardinality":"list","kind":"value","name":"labels","source":"handlerValue","type":{"kind":"scalar","name":"string"}},{"cardinality":"optional","kind":"value","name":"hint","source":"handlerValue","type":{"kind":"scalar","name":"string"}}],"prerequisites":[],"requirements":[],"sequence":null,"version":2},{"input":{"enums":[],"models":[]},"inputs":[{"cardinality":"single","kind":"value","list":false,"name":"to","nullable":false,"required":true,"type":{"kind":"scalar","name":"string"}},{"cardinality":"single","kind":"value","list":false,"name":"subject","nullable":false,"required":true,"type":{"kind":"scalar","name":"string"}},{"cardinality":"single","kind":"value","list":false,"name":"body","nullable":false,"required":true,"type":{"kind":"scalar","name":"string"}}],"kind":"mutation","name":"SendEmail","outputEnums":[],"outputs":[{"cardinality":"single","kind":"value","name":"messageId","source":"handlerValue","type":{"kind":"scalar","name":"string"}}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[]},"inputs":[{"cardinality":"single","kind":"value","list":false,"name":"query","nullable":true,"required":true,"type":{"kind":"scalar","name":"string"}}],"kind":"query","name":"TodoPage","outputEnums":[],"outputs":[{"cardinality":"list","handlerType":{"fields":[{"name":"id","type":{"kind":"scalar","name":"string"}}],"kind":"identity","model":"Todo"},"kind":"model","model":"Todo","modelReadVersion":1,"name":"todos","source":"handlerIdentity"},{"cardinality":"single","kind":"value","name":"count","source":"handlerValue","type":{"kind":"scalar","name":"int"}},{"cardinality":"single","kind":"value","name":"asOf","source":"handlerValue","type":{"kind":"scalar","name":"dateTime"}},{"cardinality":"optional","kind":"value","name":"next","source":"handlerValue","type":{"kind":"scalar","name":"string"}}],"prerequisites":[],"requirements":[],"sequence":null,"version":1},{"input":{"enums":[],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Todo"}]},"inputs":[{"allowedPatchFields":["title"],"cardinality":"single","kind":"model","model":"Todo","name":"todo","operation":"update"}],"kind":"mutation","name":"UpdateTodo","outputEnums":[],"outputs":[],"prerequisites":[],"requirements":[],"sequence":null,"version":1}],"clientPolicies":[],"enums":[{"name":"Mood","values":["calm","busy"]}],"models":[{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Todo","relations":[],"unique":[],"version":1},{"fields":[{"createDefault":{"kind":"uuid"},"name":"id","nullable":false,"type":{"kind":"scalar","name":"uuid"}},{"createDefault":{"kind":"literal","value":""},"name":"body","nullable":false,"type":{"kind":"scalar","name":"string"}},{"createDefault":{"kind":"literal","value":"calm"},"name":"mood","nullable":false,"type":{"kind":"enum","name":"Mood"}},{"createDefault":{"kind":"now"},"name":"createdAt","nullable":false,"type":{"kind":"scalar","name":"dateTime"}},{"createDefault":{"kind":"literal","value":"inbox"},"name":"tag","nullable":true,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Note","relations":[],"unique":[],"version":1},{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"body","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Entry","relations":[],"unique":[],"version":1},{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"entryId","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"url","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Media","relations":[],"unique":[],"version":1},{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"entryId","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"journal","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"position","nullable":false,"type":{"kind":"scalar","name":"int"}}],"identity":["id"],"name":"Placement","relations":[],"unique":[],"version":1},{"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"x","nullable":false,"type":{"kind":"scalar","name":"float"}},{"name":"ys","nullable":false,"type":{"element":{"kind":"scalar","name":"float"},"kind":"list"}}],"identity":["id"],"name":"Pin","relations":[],"unique":[],"version":1}],"prerequisites":[],"requirements":[],"resultModels":[{"enums":[],"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"body","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Entry","version":1},{"enums":[],"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"entryId","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"url","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Media","version":1},{"enums":[{"name":"Mood","values":["calm","busy"]}],"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"uuid"}},{"name":"body","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"mood","nullable":false,"type":{"kind":"enum","name":"Mood"}},{"name":"createdAt","nullable":false,"type":{"kind":"scalar","name":"dateTime"}},{"name":"tag","nullable":true,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Note","version":1},{"enums":[],"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"x","nullable":false,"type":{"kind":"scalar","name":"float"}},{"name":"ys","nullable":false,"type":{"element":{"kind":"scalar","name":"float"},"kind":"list"}}],"identity":["id"],"name":"Pin","version":1},{"enums":[],"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"entryId","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"journal","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"position","nullable":false,"type":{"kind":"scalar","name":"int"}}],"identity":["id"],"name":"Placement","version":1},{"enums":[],"fields":[{"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},{"name":"title","nullable":false,"type":{"kind":"scalar","name":"string"}}],"identity":["id"],"name":"Todo","version":1}]}') as Map<String,dynamic>;
 enum Mood { calm, busy }
 /// What a fresh create of Todo accepts: a complete [Todo], or a [TodoCreate] that may omit fields with creation defaults.
 abstract interface class TodoCreateInput { Map<String,dynamic> toCreateRecord(); }
@@ -168,6 +168,37 @@ class PlacementIdentity {
  id: row['id'] as String,
  );
 }
+/// What a fresh create of Pin accepts: a complete [Pin], or a [PinCreate] that may omit fields with creation defaults.
+abstract interface class PinCreateInput { Map<String,dynamic> toCreateRecord(); }
+class Pin implements PinCreateInput {
+ final String id;
+ final double x;
+ final List<double> ys;
+ const Pin({required this.id,required this.x,required this.ys});
+ Map<String,dynamic> toRecord() => {
+ 'id': id,
+ 'x': x,
+ 'ys': ys.map((e) => e).toList(),
+ };
+ factory Pin.fromRecord(Map<String,dynamic> row) => Pin(
+ id: row['id'] as String,
+ x: (row['x'] as num).toDouble(),
+ ys: (row['ys'] as List).map((e) => (e as num).toDouble()).toList(),
+ );
+ @override
+ Map<String,dynamic> toCreateRecord() => toRecord();
+ PinIdentity get identity => PinIdentity(id: id);
+}
+class PinIdentity {
+ final String id;
+ const PinIdentity({required this.id});
+ Map<String,dynamic> toRecord() => {
+ 'id': id,
+ };
+ factory PinIdentity.fromRecord(Map<String,dynamic> row) => PinIdentity(
+ id: row['id'] as String,
+ );
+}
 class TodoCreate implements TodoCreateInput {
  final String id;
  final String title;
@@ -230,6 +261,18 @@ class PlacementCreate implements PlacementCreateInput {
  'entryId': entryId,
  'journal': journal,
  'position': position,
+ };
+}
+class PinCreate implements PinCreateInput {
+ final String id;
+ final double x;
+ final List<double> ys;
+ const PinCreate({required this.id,required this.x,required this.ys});
+ @override
+ Map<String,dynamic> toCreateRecord() => {
+ 'id': id,
+ 'x': x,
+ 'ys': ys.map((e) => e).toList(),
  };
 }
 class TodoFilter {
@@ -301,6 +344,17 @@ class PlacementFilter {
 }
 enum PlacementOrderField {byId('id'),byEntryId('entryId'),byJournal('journal'),byPosition('position'); final String wireName; const PlacementOrderField(this.wireName);}
 class PlacementOrder { final PlacementOrderField field; final bool descending; const PlacementOrder(this.field,{this.descending=false}); Map<String,dynamic> toRecord()=>{'field':field.wireName,'direction':descending?'descending':'ascending'}; }
+class PinFilter {
+ final Present<String>? id;
+ final Present<double>? x;
+ const PinFilter({this.id,this.x});
+ Map<String,dynamic> toRecord()=>{
+ if(id!=null)'id':id!.value,
+ if(x!=null)'x':x!.value,
+};
+}
+enum PinOrderField {byId('id'),byX('x'); final String wireName; const PinOrderField(this.wireName);}
+class PinOrder { final PinOrderField field; final bool descending; const PinOrder(this.field,{this.descending=false}); Map<String,dynamic> toRecord()=>{'field':field.wireName,'direction':descending?'descending':'ascending'}; }
 Todo _copyTodoWatch(Todo value) => value;
 class TodoModel { final ReadPort port; TodoModel(this.port);
  Future<Todo?> get(TodoIdentity identity) async { final row=await port.read('Todo',identity.toRecord()); return row == null ? null : Todo.fromRecord(row); }
@@ -350,6 +404,20 @@ class PlacementLiveModel extends PlacementModel { final Client client; Placement
  Stream<List<Placement>> watch({PlacementFilter? where}) => client.watchDecoded<Placement>('Placement', where:where?.toRecord()??{},decode:Placement.fromRecord,copy:_copyPlacementWatch);
  /// This record's sync state: its pending mutations and retained rejections. Local only.
  Future<SyncState> syncState(PlacementIdentity identity) async => SyncState.fromRecord(await client.recordSyncState('Placement', identity.toRecord()));
+}
+Pin _copyPinWatch(Pin value) => Pin(
+ id: value.id,
+ x: value.x,
+ ys: value.ys.map((e) => e).toList(),
+);
+class PinModel { final ReadPort port; PinModel(this.port);
+ Future<Pin?> get(PinIdentity identity) async { final row=await port.read('Pin',identity.toRecord()); return row == null ? null : Pin.fromRecord(row); }
+ Future<List<Pin>> query({PinFilter? where,List<PinOrder> orderBy=const [],int? limit}) async => (await port.querySpec('Pin',{'filter':where?.toRecord()??{},'orderBy':orderBy.map((o)=>o.toRecord()).toList(),if(limit!=null)'limit':limit})).map(Pin.fromRecord).toList();
+}
+class PinLiveModel extends PinModel { final Client client; PinLiveModel(this.client) : super(client);
+ Stream<List<Pin>> watch({PinFilter? where}) => client.watchDecoded<Pin>('Pin', where:where?.toRecord()??{},decode:Pin.fromRecord,copy:_copyPinWatch);
+ /// This record's sync state: its pending mutations and retained rejections. Local only.
+ Future<SyncState> syncState(PinIdentity identity) async => SyncState.fromRecord(await client.recordSyncState('Pin', identity.toRecord()));
 }
 /// Public Action lifecycle types are owned by the SDK.
 typedef TodoDelete = TodoIdentity;
@@ -414,6 +482,18 @@ class PlacementUpdate implements _DartActionRecord {
  if (entryId != null) 'entryId': _dartActionEncode(entryId!.value),
  if (journal != null) 'journal': _dartActionEncode(journal!.value),
  if (position != null) 'position': _dartActionEncode(position!.value),
+ };
+}
+typedef PinDelete = PinIdentity;
+class PinUpdate implements _DartActionRecord {
+ final String id;
+ final Present<double>? x;
+ final Present<List<double>>? ys;
+ const PinUpdate({required this.id,this.x,this.ys});
+ Map<String,dynamic> toRecord() => {
+ 'id': _dartActionEncode(id),
+ if (x != null) 'x': _dartActionEncode(x!.value),
+ if (ys != null) 'ys': _dartActionEncode(ys!.value),
  };
 }
 class AddNoteHandlerInput implements _DartActionRecord {
@@ -572,6 +652,81 @@ class EditAndShowHandlerOutput implements _DartActionRecord {
  const EditAndShowHandlerOutput({required this.todo});
  Map<String,dynamic> toRecord() => {
  'todo': _dartActionEncode(todo),
+ };
+}
+class MovePinPinUpdate implements _DartActionRecord {
+ final String id;
+ final Present<double>? x;
+ final Present<List<double>>? ys;
+ const MovePinPinUpdate({required this.id,this.x,this.ys});
+ Map<String,dynamic> toRecord() => {
+ 'id': _dartActionEncode(id),
+ if (x != null) 'x': _dartActionEncode(x!.value),
+ if (ys != null) 'ys': _dartActionEncode(ys!.value),
+ };
+}
+class MovePinHandlerInput implements _DartActionRecord {
+ final MovePinPinUpdate pin;
+ const MovePinHandlerInput({required this.pin});
+ Map<String,dynamic> toRecord() => {
+ 'pin': _dartActionEncode(pin),
+ };
+}
+class MovePinInput implements _DartActionRecord {
+ final MovePinPinUpdate pin;
+ const MovePinInput({required this.pin});
+ Map<String,dynamic> toRecord() => {
+ 'pin': _dartActionEncode(pin),
+ };
+}
+class MovePinOutput implements _DartActionRecord {
+ final Pin pin;
+ const MovePinOutput({required this.pin});
+ Map<String,dynamic> toRecord() => {
+ 'pin': _dartActionEncode(pin),
+ };
+}
+class MovePinHandlerOutput implements _DartActionRecord {
+ final PinIdentity pin;
+ const MovePinHandlerOutput({required this.pin});
+ Map<String,dynamic> toRecord() => {
+ 'pin': _dartActionEncode(pin),
+ };
+}
+class PlacePinHandlerInput implements _DartActionRecord {
+ final Pin pin;
+ final double at;
+ const PlacePinHandlerInput({required this.pin,required this.at});
+ Map<String,dynamic> toRecord() => {
+ 'pin': _dartActionEncode(pin),
+ 'at': _dartActionEncode(at),
+ };
+}
+class PlacePinInput implements _DartActionRecord {
+ final PinCreateInput pin;
+ final double at;
+ const PlacePinInput({required this.pin,required this.at});
+ Map<String,dynamic> toRecord() => {
+ 'pin': _dartActionEncode(pin),
+ 'at': _dartActionEncode(at),
+ };
+}
+class PlacePinOutput implements _DartActionRecord {
+ final Pin pin;
+ final double at;
+ const PlacePinOutput({required this.pin,required this.at});
+ Map<String,dynamic> toRecord() => {
+ 'pin': _dartActionEncode(pin),
+ 'at': _dartActionEncode(at),
+ };
+}
+class PlacePinHandlerOutput implements _DartActionRecord {
+ final PinIdentity pin;
+ final double at;
+ const PlacePinHandlerOutput({required this.pin,required this.at});
+ Map<String,dynamic> toRecord() => {
+ 'pin': _dartActionEncode(pin),
+ 'at': _dartActionEncode(at),
  };
 }
 class PublishEntryHandlerInput implements _DartActionRecord {
@@ -849,6 +1004,8 @@ abstract interface class MutationHandlers<Ctx> {
  MutationAnnotateTodoHandlers<Ctx> get annotateTodo;
  MutationDeleteTodoHandlers<Ctx> get deleteTodo;
  MutationEditAndShowHandlers<Ctx> get editAndShow;
+ MutationMovePinHandlers<Ctx> get movePin;
+ MutationPlacePinHandlers<Ctx> get placePin;
  MutationPublishEntryHandlers<Ctx> get publishEntry;
  MutationRestampHandlers<Ctx> get restamp;
  MutationRetitleTodosHandlers<Ctx> get retitleTodos;
@@ -870,6 +1027,12 @@ abstract interface class MutationDeleteTodoHandlers<Ctx> {
 }
 abstract interface class MutationEditAndShowHandlers<Ctx> {
  Future<EditAndShowHandlerOutput> v1(MutationHandlerCall<Ctx, EditAndShowHandlerInput> call);
+}
+abstract interface class MutationMovePinHandlers<Ctx> {
+ Future<MovePinHandlerOutput> v1(MutationHandlerCall<Ctx, MovePinHandlerInput> call);
+}
+abstract interface class MutationPlacePinHandlers<Ctx> {
+ Future<PlacePinHandlerOutput> v1(MutationHandlerCall<Ctx, PlacePinHandlerInput> call);
 }
 abstract interface class MutationPublishEntryHandlers<Ctx> {
  Future<PublishEntryHandlerOutput> v1(MutationHandlerCall<Ctx, PublishEntryHandlerInput> call);
@@ -925,6 +1088,9 @@ dynamic _dartActionEncode(dynamic value) {
  if (value is Placement) return value.toRecord();
  if (value is PlacementCreateInput) return value.toCreateRecord();
  if (value is PlacementIdentity) return value.toRecord();
+ if (value is Pin) return value.toRecord();
+ if (value is PinCreateInput) return value.toCreateRecord();
+ if (value is PinIdentity) return value.toRecord();
  return value;
 }
 /// Named Mutations use the same owned local scope on client and transaction.
@@ -942,6 +1108,7 @@ class LiveModels { final Client port; LiveModels(this.port);
  late final EntryLiveModel entry = EntryLiveModel(port);
  late final MediaLiveModel media = MediaLiveModel(port);
  late final PlacementLiveModel placement = PlacementLiveModel(port);
+ late final PinLiveModel pin = PinLiveModel(port);
 }
 class TxModels { final ReadPort port; TxModels(this.port);
  late final TodoModel todo = TodoModel(port);
@@ -949,6 +1116,7 @@ class TxModels { final ReadPort port; TxModels(this.port);
  late final EntryModel entry = EntryModel(port);
  late final MediaModel media = MediaModel(port);
  late final PlacementModel placement = PlacementModel(port);
+ late final PinModel pin = PinModel(port);
 }
 /// One-shot remote reads: the complete snapshot through the Model's Loader, or null. `store: false` skips local cache writes.
 class FetchModels { final Client _client; FetchModels(this._client);
@@ -957,6 +1125,7 @@ class FetchModels { final Client _client; FetchModels(this._client);
  Future<Entry?> entry(EntryIdentity identity, {bool store = true}) => _client.fetchModel('Entry', 1, identity.toRecord(), Entry.fromRecord, store: store);
  Future<Media?> media(MediaIdentity identity, {bool store = true}) => _client.fetchModel('Media', 1, identity.toRecord(), Media.fromRecord, store: store);
  Future<Placement?> placement(PlacementIdentity identity, {bool store = true}) => _client.fetchModel('Placement', 1, identity.toRecord(), Placement.fromRecord, store: store);
+ Future<Pin?> pin(PinIdentity identity, {bool store = true}) => _client.fetchModel('Pin', 1, identity.toRecord(), Pin.fromRecord, store: store);
 }
 class GeneratedTransaction { final Transaction transaction; late final TxModels models=TxModels(transaction); GeneratedTransaction(this.transaction); }
 class TransactionMutations {
@@ -966,6 +1135,8 @@ class TransactionMutations {
  late final AnnotateTodoMutation annotateTodo = AnnotateTodoMutation(port);
  late final DeleteTodoMutation deleteTodo = DeleteTodoMutation(port);
  late final EditAndShowMutation editAndShow = EditAndShowMutation(port);
+ late final MovePinMutation movePin = MovePinMutation(port);
+ late final PlacePinMutation placePin = PlacePinMutation(port);
  late final PublishEntryMutation publishEntry = PublishEntryMutation(port);
  late final RestampMutation restamp = RestampMutation(port);
  late final RetitleTodosMutation retitleTodos = RetitleTodosMutation(port);
@@ -996,6 +1167,16 @@ class EditAndShowMutation {
  final SubmitMutationPort port; EditAndShowMutation(this.port);
  Map<String,dynamic> _encode(EditAndShowInput input) => {'todo': _dartActionEncode(input.todo), 'shown': _dartActionEncode(input.shown)};
  Future<Call<EditAndShowOutput>> call(EditAndShowInput input) => port.submitMutation<EditAndShowOutput>('EditAndShow', 1, _encode(input), (value) { final row = (value as Map).cast<String,dynamic>(); return EditAndShowOutput(todo: Todo.fromRecord((row['todo'] as Map).cast<String,dynamic>())); });
+}
+class MovePinMutation {
+ final SubmitMutationPort port; MovePinMutation(this.port);
+ Map<String,dynamic> _encode(MovePinInput input) => {'pin': _dartActionEncode(input.pin)};
+ Future<Call<MovePinOutput>> call(MovePinInput input) => port.submitMutation<MovePinOutput>('MovePin', 1, _encode(input), (value) { final row = (value as Map).cast<String,dynamic>(); return MovePinOutput(pin: Pin.fromRecord((row['pin'] as Map).cast<String,dynamic>())); });
+}
+class PlacePinMutation {
+ final SubmitMutationPort port; PlacePinMutation(this.port);
+ Map<String,dynamic> _encode(PlacePinInput input) => {'pin': _dartActionEncode(input.pin), 'at': _dartActionEncode(input.at)};
+ Future<Call<PlacePinOutput>> call(PlacePinInput input) => port.submitMutation<PlacePinOutput>('PlacePin', 1, _encode(input), (value) { final row = (value as Map).cast<String,dynamic>(); return PlacePinOutput(pin: Pin.fromRecord((row['pin'] as Map).cast<String,dynamic>()), at: (row['at'] as num).toDouble()); });
 }
 class PublishEntryMutation {
  final SubmitMutationPort port; PublishEntryMutation(this.port);

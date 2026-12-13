@@ -562,12 +562,77 @@ test("retired hook, enqueue-Query, anonymous write and multistream facades are a
   }
 });
 
-test("Dart default/date codecs execute against the same actual host", async () => {
+/** The whole-number Floats of AXTON-37, with -0 and a fraction beside them. */
+const floats = [0, 1, -1, 1e15, -0, 0.5];
+/** `call.wait()`, or a refusal naming the act after `ms` instead of a hang. */
+async function settled<T>(call: { wait(): Promise<T> }, label: string, ms = 10000) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      call.wait(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error(`${label} never settled`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test("whole-number Floats settle in Model input, list and argument, and read back from the server (AXTON-37)", async () => {
+  const writer = await session();
+  const reader = await session();
+  try {
+    const pin = (x: number) => ({ id: `pin-${Object.is(x, -0) ? "-0" : x}`, x, ys: [x, 0.5, 2] });
+    for (const x of floats) {
+      const outcome = await settled(
+        await writer.client.mutations.placePin({ pin: pin(x), at: x }),
+        `PlacePin x=${x}`,
+      );
+      assert.equal(outcome.error, null, `PlacePin x=${x}`);
+      assert.deepEqual(outcome.result.pin, { ...pin(x), x: x || 0, ys: [x || 0, 0.5, 2] });
+      assert.ok(Object.is(outcome.result.at, x || 0), `PlacePin at=${x}`);
+    }
+    // An update patch: the arranged item lands exactly on an edge.
+    const moved = await settled(
+      await writer.client.mutations.movePin({ pin: { id: "pin-0.5", x: 1, ys: [0, 1] } }),
+      "MovePin x=1",
+    );
+    assert.equal(moved.error, null);
+    assert.deepEqual(moved.result.pin, { id: "pin-0.5", x: 1, ys: [0, 1] });
+    assert.equal((await writer.client.syncState()).pending, 0);
+    // The handler received numbers, -0 normalized to 0.
+    assert.deepEqual(
+      fixture.pins.map((args: any) => args.pin.x),
+      [...floats.map((x) => x || 0), 1],
+    );
+    // Another device reads the server's rows (PostgreSQL gives `1`, not `1.0`).
+    const byId = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
+    const expected = floats
+      .map((x) => (x === 0.5 ? { id: "pin-0.5", x: 1, ys: [0, 1] } : { ...pin(x), x: x || 0, ys: [x || 0, 0.5, 2] }))
+      .sort(byId);
+    await reader.client.bootstrap();
+    await wait(
+      async () => (await reader.client.models.pin.query()).length === floats.length,
+      "the reader receives every Pin",
+    );
+    const read = (await reader.client.models.pin.query())
+      .map(({ id, x, ys }) => ({ id, x, ys }))
+      .sort(byId);
+    assert.deepEqual(read, expected);
+    for (const row of read) assert.ok(!Object.is(row.x, -0), "-0 reads as 0");
+  } finally {
+    await writer.close();
+    await reader.close();
+  }
+});
+
+test("Dart default/date/Float codecs execute against the same actual host", async () => {
   const dir = await mkdtemp(join(tmpdir(), "axton-action-dart-"));
   try {
     const library =
       process.env.AXTON_LIBRARY ?? process.env.AXTON_DART_LIBRARY!;
-    for (const script of ["action_e2e_datetime.dart"]) {
+    for (const script of ["action_e2e_datetime.dart", "action_e2e_float.dart"]) {
       const result = await promisify(execFile)(
         "dart",
         ["run", script, proxy.url, join(dir, script), library],
@@ -605,7 +670,7 @@ test("Dart default/date codecs execute against the same actual host", async () =
 });
 
 test(
-  "Swift default/date codecs execute against the same actual host",
+  "Swift default/date/Float codecs execute against the same actual host",
   { skip: process.platform !== "darwin" && "Swift drivers need macOS" },
   async () => {
     assert.ok(process.env.AXTON_SWIFT_BIN, "Swift must participate on macOS");

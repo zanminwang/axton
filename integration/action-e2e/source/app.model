@@ -64,3 +64,14 @@ model Placement {
  @@id(id)
 }
 mutation PublishEntry(entry Entry.create, media Media.create[], placement Placement.create)
+// Whole-number Floats (AXTON-37): 0, 1, -1 and 1e15 are Floats like 0.5, in
+// a Model input, a Float list and a scalar argument; the act settles and the
+// server's rows read back as the same numbers.
+model Pin {
+ id String
+ x Float
+ ys Float[]
+ @@id(id)
+}
+mutation PlacePin(pin Pin.create, at Float) { pin Pin at Float }
+mutation MovePin(pin Pin.update<x,ys>) { pin Pin }

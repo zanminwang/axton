@@ -1491,3 +1491,51 @@ fn the_shared_check_parses_each_retained_descriptor_model_once_per_open() {
         "a second rebuild parses nothing"
     );
 }
+/// A whole-number Float is saved as `1` (canonical JSON has no `1.0`) and
+/// normalizes back to `1.0`; the saved input is the same value and the Batch
+/// must still freeze. Covers the Model input object and a Float list.
+#[test]
+fn whole_number_floats_freeze_into_a_batch() {
+    let s: Value = json!({"enums":[],"models":[{"name":"Spot","identity":["id"],"fields":[
+        {"name":"id","nullable":false,"type":{"kind":"scalar","name":"string"}},
+        {"name":"x","nullable":false,"type":{"kind":"scalar","name":"float"}},
+        {"name":"tags","nullable":false,"type":{"kind":"list","element":{"kind":"scalar","name":"float"}}}]}],
+        "actions":[{"name":"Place","version":1,"inputs":[
+            {"kind":"model","name":"spot","model":"Spot","operation":"create","cardinality":"single"},
+            {"kind":"value","name":"at","type":{"kind":"scalar","name":"float"},"nullable":false,"required":true,"list":false}],"outputs":[]}]});
+    for (x, at) in [
+        (json!(1), json!(0)),
+        (json!(0), json!(1)),
+        (json!(-1), json!(-1.0)),
+        (json!(1e15), json!(1.0)),
+        (json!(-0.0), json!(0.5)),
+        (json!(0.5), json!(2)),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = Client::open(
+            SqliteStore::open(d.path().join("db")).unwrap(),
+            Schema::from_value(s.clone()).unwrap(),
+            "User:u",
+        )
+        .unwrap();
+        c.initialize_stream(0, "1").unwrap();
+        let input = json!({"spot":{"id":"a","x":x,"tags":[x, 0.5, 3]},"at":at});
+        c.transaction(|tx| tx.submit_mutation("Place", 1, input.clone()))
+            .unwrap();
+        let b = c
+            .freeze_batch()
+            .unwrap_or_else(|e| panic!("{input}: {e}"))
+            .unwrap();
+        let sent = wire::reconstruct_input(&b.mutations[0].operations).unwrap();
+        assert_eq!(
+            sent["spot"]["x"].as_f64(),
+            Some(if x == json!(-0.0) {
+                0.0
+            } else {
+                x.as_f64().unwrap()
+            }),
+            "{input}"
+        );
+        assert_eq!(sent["at"].as_f64(), at.as_f64(), "{input}");
+    }
+}

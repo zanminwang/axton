@@ -10,7 +10,7 @@ import { GeneratedClient } from "./fixtures/round-trip/generated/client.ts";
 import { connection } from "./protocol-fixture.mjs";
 
 test(
-  "Node and Dart agree on typed optimism, acceptance and rejection",
+  "Node, Dart and Swift agree on typed optimism, acceptance and rejection",
   { timeout: 60000 },
   async () => {
     const app = await createExample();
@@ -55,6 +55,20 @@ test(
         .find((x) => x.startsWith("PARITY "));
       assert.ok(output, result.stdout);
       assert.deepEqual(JSON.parse(output.slice(7)), expected);
+      // Swift runs the same program (bindings/swift/Drivers/RoundTrip).
+      if (process.platform === "darwin") {
+        assert.ok(process.env.AXTON_SWIFT_BIN, "Swift must participate on macOS");
+        const swift = await promisify(execFile)(
+          join(process.env.AXTON_SWIFT_BIN, "axton-swift-round-trip"),
+          ["parity", server.url, dir],
+          { timeout: 30000, env: process.env },
+        );
+        const line = swift.stdout
+          .split("\n")
+          .find((x) => x.startsWith("PARITY "));
+        assert.ok(line, swift.stdout);
+        assert.deepEqual(JSON.parse(line.slice(7)), expected);
+      }
     } finally {
       await client?.close();
       await app.close();

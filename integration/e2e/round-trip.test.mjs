@@ -138,7 +138,7 @@ test(
 );
 
 test(
-  "live catch-up spans bounded pages, commits watchers, preserves offline dependent edits and Dart delivery",
+  "live catch-up spans bounded pages, commits watchers, preserves offline dependent edits and Dart and Swift delivery",
   { timeout: 90000 },
   async () => {
     const f = await fixture();
@@ -203,6 +203,20 @@ test(
         (await f.app.db.entry.findUnique({ where: { id: "entry-1" } })).text,
         "from Dart",
       );
+      // Swift runs the same program (bindings/swift/Drivers/RoundTrip).
+      if (process.platform === "darwin") {
+        assert.ok(process.env.AXTON_SWIFT_BIN, "Swift must participate on macOS");
+        const swift = await promisify(execFile)(
+          join(process.env.AXTON_SWIFT_BIN, "axton-swift-round-trip"),
+          ["round-trip", f.proxy.url, f.dir],
+          { timeout: 30000, env: process.env },
+        );
+        assert.match(swift.stdout, /Swift.*passed/);
+        assert.equal(
+          (await f.app.db.entry.findUnique({ where: { id: "entry-1" } })).text,
+          "from Swift",
+        );
+      }
     } finally {
       await reader?.close();
       await f.close();

@@ -11,7 +11,7 @@ cargo fmt --all --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 (cd integration/e2e/fixtures/round-trip && npm ci && npx prisma generate)
-cargo run -p axton-compiler -- compile integration/e2e/fixtures/round-trip/models integration/e2e/fixtures/round-trip/generated --backend-runtime ../../../../../packages/backend/server/index.mts --client-runtime ../../../../../packages/frontend/client-js/index.mts
+cargo run -p axton-compiler -- compile integration/e2e/fixtures/round-trip/models integration/e2e/fixtures/round-trip/generated --target typescript --target dart --target swift --backend-runtime ../../../../../packages/backend/server/index.mts --client-runtime ../../../../../packages/frontend/client-js/index.mts
 (cd examples/todo && npm ci && npx prisma generate)
 bash examples/todo/generate.sh
 npm run typecheck
@@ -31,6 +31,12 @@ bash integration/persistence/transaction-probe/run.sh
 node --test packages/backend/server/bindings/*.test.mjs
 node --test integration/performance/*.test.mjs
 bash integration/persistence/server/run.sh
+# The Swift client (macOS): its package tests, then drivers for the
+# cross-language suites below, built once from this checkout.
+if [[ "$(uname -s)" == Darwin ]]; then
+  export AXTON_SWIFT_BIN="$(bash scripts/build-swift-drivers.sh)"
+  (cd bindings/swift && swift test)
+fi
 bash integration/sdk/run-host.sh
 bash integration/sdk/run-capacity.sh
 case "$(uname -s)" in

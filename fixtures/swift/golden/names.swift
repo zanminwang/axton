@@ -572,16 +572,15 @@ public struct DefaultInput: Swift.Sendable {
         self.label = label
     }
     var record: Axton.Record {
-        var record: Axton.Record = [
+        [
             "task": Axton.JSONValue.object(task.createRecord),
+            "other": other.map { Axton.JSONValue.object($0.createRecord) } ?? Axton.JSONValue.null,
             "many": Axton.JSONValue.array(many.map { Axton.JSONValue.object($0.createRecord) }),
             "patch": Axton.JSONValue.object(patch.record),
             "gone": Axton.JSONValue.array(gone.map { Axton.JSONValue.object($0.record) }),
             "tag": tag.jsonValue,
             "label": label.jsonValue,
         ]
-        if let value = other { record["other"] = Axton.JSONValue.object(value.createRecord) }
-        return record
     }
 }
 

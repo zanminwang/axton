@@ -47,6 +47,8 @@ bash scripts/build-swift-xcframework.sh
 
 See the [package README](../../../bindings/swift/README.md#test) for what each test target covers.
 
+On macOS the cross-language suites also run Swift: command-line drivers in `bindings/swift/Drivers` that the TypeScript tests spawn against the real server, as they spawn Dart programs. `scripts/test.sh` builds them once and exports their directory as `AXTON_SWIFT_BIN`; a runner started on its own builds them with [build-swift-drivers.sh](../../../scripts/build-swift-drivers.sh). On macOS the Swift legs fail without `AXTON_SWIFT_BIN`; on Linux they are skipped. [clients.test.mjs](../../../integration/e2e/clients.test.mjs) runs the same scenarios for the TypeScript and Swift clients against a server it kills and restarts, and requires identical transcripts.
+
 Focused database and end-to-end runners create temporary PostgreSQL clusters and clean them up on exit. Their commands are linked under [Integration](integration/README.md) and [End-to-end](end-to-end.md). The [generated API runner](../../../integration/generated-api/verify.sh) regenerates its checked-in fixtures; inspect any resulting changes.
 
 ## Release packages

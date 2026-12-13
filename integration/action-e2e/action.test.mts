@@ -604,6 +604,40 @@ test("Dart default/date codecs execute against the same actual host", async () =
   }
 });
 
+test(
+  "Swift default/date codecs execute against the same actual host",
+  { skip: process.platform !== "darwin" && "Swift drivers need macOS" },
+  async () => {
+    assert.ok(process.env.AXTON_SWIFT_BIN, "Swift must participate on macOS");
+    const dir = await mkdtemp(join(tmpdir(), "axton-action-swift-"));
+    try {
+      const result = await promisify(execFile)(
+        `${process.env.AXTON_SWIFT_BIN}/axton-swift-action-dates`,
+        [proxy.url, join(dir, "swift-dates")],
+        { timeout: 40000, env: process.env },
+      );
+      assert.match(result.stdout, /passed/);
+      const facts = JSON.parse(result.stdout.trim().split("\n").at(-1)!);
+      const captured = fixture.restamps.slice(-4);
+      assert.equal(captured.length, 4);
+      assert.equal(captured[0]!.note, null);
+      assert.equal(captured[1]!.note, null);
+      for (const entry of captured)
+        assert.equal(entry.at.toISOString(), new Date(facts.at).toISOString());
+      assert.equal(
+        captured[2]!.note?.createdAt?.toISOString(),
+        new Date(facts.moved).toISOString(),
+      );
+      assert.equal(
+        captured[3]!.note?.createdAt?.toISOString(),
+        new Date(facts.created).toISOString(),
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
 test("a suspended real Query handler leaves Stream sync and committed local transactions responsive", { timeout: 30000 }, async () => {
   const s = await session();
   let entered!: () => void, release!: () => void;

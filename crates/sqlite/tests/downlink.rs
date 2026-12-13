@@ -1,5 +1,7 @@
 use axton_client::{Client, Schema, sync::DeliveryQueue, wire};
 use axton_sqlite::SqliteStore;
+#[path = "downlink/backoff.rs"]
+mod backoff;
 pub mod common;
 #[path = "downlink/prefetch.rs"]
 mod prefetch;

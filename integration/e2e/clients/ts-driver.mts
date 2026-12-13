@@ -68,6 +68,11 @@ const ops: Record<string, (request: any) => Promise<unknown>> = {
   async query() {
     return sorted(await opened().models.entry.query());
   },
+  /** The server's `FindEntry` Query, not stored: a direct call. */
+  async find({ key }) {
+    const found = await opened().queries.findEntry({ id: key }, { store: false });
+    return found.entry ? row(found.entry) : null;
+  },
   async edit({ key, text, handle }) {
     calls.set(
       handle,
@@ -131,7 +136,11 @@ const ops: Record<string, (request: any) => Promise<unknown>> = {
 const describe = (error: any) =>
   error instanceof CallError
     ? { kind: "CallError", code: error.code }
-    : { kind: "other", message: String(error?.message ?? error) };
+    : {
+        kind: "other",
+        message: String(error?.message ?? error),
+        ...(typeof error?.code === "string" ? { code: error.code } : {}),
+      };
 
 const running: Promise<void>[] = [];
 send({ event: "ready" });

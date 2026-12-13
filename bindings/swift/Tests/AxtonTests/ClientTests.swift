@@ -110,6 +110,34 @@ func expectCallError<T: Sendable>(
     await first.close()
   }
 
+  /// `"User:\(uuid)"` is uppercase, and the server would answer that Stream
+  /// 403: the mistake is refused at open, before any file exists. Lowercase
+  /// UUID text and uppercase letters that are not a UUID are fine.
+  @Test func aStreamSpellingAUUIDInUppercaseIsRefusedBeforeOpening() async throws {
+    let directory = try TemporaryDirectory()
+    defer { directory.remove() }
+    let id = UUID(uuidString: "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D")!
+    let mixed = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3C4d"
+    for stream in [
+      "User:\(id)", "User:\(id.uuidString)", "Pair:\(id.uuidString.lowercased())/\(id)", "User:\(mixed)",
+      "user-\(id)",
+    ] {
+      await expectAxtonError(.invalidArgument) {
+        try await Client.open(at: directory.file(), schema: entrySchema, stream: stream)
+      }
+      #expect(!FileManager.default.fileExists(atPath: directory.file().path))
+    }
+    // Not UUIDs: no UUID-shaped run, or one inside a longer hex token.
+    let accepted = [
+      "User:\(id.uuidString.lowercased())", "Team:Design", "Team-A", "User:ABCDEF",
+      "Key:\(id.uuidString)AB", "Key:AB\(id.uuidString)", "Key:X\(id.uuidString)",
+    ]
+    for (index, stream) in accepted.enumerated() {
+      let client = try await Client.open(at: directory.file("\(index).db"), schema: entrySchema, stream: stream)
+      await client.close()
+    }
+  }
+
   @Test func aFailedOpenThrowsTheRuntimesReasonAndReleasesTheFile() async throws {
     let directory = try TemporaryDirectory()
     defer { directory.remove() }

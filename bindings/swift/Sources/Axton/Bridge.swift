@@ -28,17 +28,32 @@ struct EffectOutcome: Sendable {
   let message: String
   let status: Int?
   let refusal: String?
+  /// The `code` of a non-2xx answer's JSON body: with `status`, how the
+  /// runtime tells a refusal that ends the connection from a failure it
+  /// retries (`crates/client/src/sync/refusal.rs`). It never reads `message`.
+  let code: String?
   let retry: Bool
 
   static func success(_ value: JSONValue? = nil) -> EffectOutcome {
-    EffectOutcome(ok: true, value: value, message: "", status: nil, refusal: nil, retry: false)
+    EffectOutcome(
+      ok: true, value: value, message: "", status: nil, refusal: nil, code: nil, retry: false)
   }
 
   static func failure(
-    _ message: String, status: Int? = nil, refusal: String? = nil, retry: Bool = false
+    _ message: String, status: Int? = nil, refusal: String? = nil, code: String? = nil,
+    retry: Bool = false
   ) -> EffectOutcome {
     EffectOutcome(
-      ok: false, value: nil, message: message, status: status, refusal: refusal, retry: retry)
+      ok: false, value: nil, message: message, status: status, refusal: refusal, code: code,
+      retry: retry)
+  }
+
+  /// The string `code` of a JSON object body, if it has one.
+  static func code(of body: String) -> String? {
+    guard case .object(let object)? = try? JSONValue.parse(body),
+      case .string(let code)? = object["code"]
+    else { return nil }
+    return code
   }
 
   var wire: JSONValue {
@@ -50,6 +65,7 @@ struct EffectOutcome: Sendable {
     var error: Record = ["message": .string(message)]
     if let status { error["status"] = .int(status) }
     if let refusal { error["refusal"] = .string(refusal) }
+    if let code { error["code"] = .string(code) }
     if retry { error["retry"] = .bool(true) }
     return .object(["ok": .bool(false), "error": .object(error)])
   }

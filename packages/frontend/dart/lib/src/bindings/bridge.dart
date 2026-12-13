@@ -351,13 +351,15 @@ class Effect {
   void emit(Object value) => _send({'ok': true, 'value': value});
 
   /// The effect failed, with the HTTP [status] the failure carried, if any,
-  /// and the body of an admission [refusal]. It ends a socket stream too.
+  /// the body of an admission [refusal], and the [code] of the answer's
+  /// JSON body. It ends a socket stream too.
   /// [retry] marks a prerequisite handler's transient failure, which the
   /// runtime retries with backoff.
   void fail(
     String message, {
     int? status,
     String? refusal,
+    String? code,
     bool retry = false,
   }) {
     _send({
@@ -366,6 +368,7 @@ class Effect {
         'message': message,
         if (status != null) 'status': status,
         if (refusal != null) 'refusal': refusal,
+        if (code != null) 'code': code,
         if (retry) 'retry': true,
       },
     });

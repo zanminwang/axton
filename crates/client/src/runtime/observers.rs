@@ -32,7 +32,14 @@
 //! identity is observed: a waiter never resolves from another run's outcome.
 //! A removal or a rebuild fails the identity's waiters `subscription.closed`,
 //! the runtime's close fails them `client_closed`; waiting for connectivity is
-//! not failure and has no timeout.
+//! not failure and has no timeout. A refusal that stops the connection
+//! (`sync::refusal`, on the lanes or a direct call) is not connectivity:
+//! until the next `connect` every waiter and every new call fails with its
+//! `{code, message}` (`sync::refusal`: `store.binding`, `stream.forbidden`,
+//! `protocol.unsupported`, the admission body's `code`, else
+//! `connection.refused`), and the status shows `failed` with it - for a
+//! complete run too, whose rows no longer follow the server. The durable run
+//! is untouched: the next `connect` shows it again.
 //!
 //! **Watches.** `watch {model, spec}` runs the query on the committed reader,
 //! answers its observer id and publishes the rows. Committed Model keys refresh
@@ -62,6 +69,9 @@ pub(super) struct Observers {
     watches: BTreeMap<u64, Watch>,
     /// The Streams the handshake of the session of this epoch covered.
     acknowledged: Option<(u64, BTreeSet<String>)>,
+    /// The `{code, message}` of the refusal that stopped the connection,
+    /// until the next `connect`.
+    refused: Option<(String, String)>,
     /// Watched read-only SQL, re-run by the tables it reads.
     pub(super) sql: super::sql_watches::SqlWatches,
 }
@@ -196,11 +206,16 @@ impl Registration {
         }
     }
     /// The public phase of the stored run and its failure, without the
-    /// stored record summaries.
-    fn bootstrap(&self) -> Value {
+    /// stored record summaries. While a refusal stops the connection, a run
+    /// shows as failed with it, a complete one too: its rows stay, but no
+    /// longer follow the server. The next `connect` shows the stored phase.
+    fn bootstrap(&self, refused: Option<&(String, String)>) -> Value {
         let Some(run) = &self.run else {
             return json!({"phase": "not-requested", "error": null});
         };
+        if let Some((code, message)) = refused {
+            return json!({"phase": "failed", "error": {"code": code, "message": message}});
+        }
         let phase = match run.state {
             BootstrapPhase::NotRequested => "not-requested",
             BootstrapPhase::Requested if !self.ready => "waiting-for-initialization",
@@ -215,12 +230,12 @@ impl Registration {
         );
         json!({"phase": phase, "error": error})
     }
-    fn status(&self, connection: &str) -> Value {
+    fn status(&self, connection: &str, refused: Option<&(String, String)>) -> Value {
         json!({
             "active": connection != "stopped",
             "initialization": if self.ready { "ready" } else { "pending" },
             "connection": connection,
-            "bootstrap": self.bootstrap(),
+            "bootstrap": self.bootstrap(refused),
         })
     }
     fn snapshot(&self, id: u64, status: Value) -> Value {
@@ -295,6 +310,17 @@ impl<S: ClientStore + 'static> ClientRuntime<S> {
             .registrations
             .entry(id)
             .or_insert_with(|| Registration::new(stream.clone()));
+        // A refusal stopped the connection: the call fails with it at once,
+        // whatever the stored run, and the load runs after the next `connect`.
+        if let Some((code, message)) = self.observers.refused.clone() {
+            self.observe_run(state);
+            self.fail(
+                request_id.to_string(),
+                message.clone(),
+                json!({"code": code, "message": message}),
+            );
+            return None;
+        }
         if state.state == BootstrapPhase::Complete {
             self.observe_run(state);
             return Some(Ok(Value::Null));
@@ -313,6 +339,50 @@ impl<S: ClientStore + 'static> ClientRuntime<S> {
             Err(e) => self.error(e.to_string()),
         }
         None
+    }
+
+    /// A refusal stopped the connection (`StoreCommand::Refused` from the
+    /// lanes, or a direct call's refusal): every
+    /// parked Bootstrap fails with `{code, message}`, and so does every
+    /// later one until `connect`. A refusal that arrives after a new
+    /// `connect` belongs to the old connection and is ignored.
+    pub(super) fn refuse_bootstraps(&mut self, code: String, message: String) {
+        if self.connection.is_some() {
+            return;
+        }
+        // The first refusal is the one reported; a later one of the same
+        // stopped connection keeps it.
+        self.observers.refused.get_or_insert((code, message));
+        self.refuse_bootstraps_now();
+        self.publish_statuses();
+    }
+
+    /// Fail every parked Bootstrap with the refusal that stopped the connection.
+    fn refuse_bootstraps_now(&mut self) {
+        let Some((code, message)) = self.observers.refused.clone() else {
+            return;
+        };
+        let parked: Vec<String> = self
+            .observers
+            .registrations
+            .values_mut()
+            .flat_map(|registration| std::mem::take(&mut registration.waiters))
+            .map(|waiter| waiter.request_id)
+            .collect();
+        for request_id in parked {
+            self.fail(
+                request_id,
+                message.clone(),
+                json!({"code": code, "message": message}),
+            );
+        }
+    }
+
+    /// A new `connect`: Bootstrap waits for it again.
+    pub(super) fn connection_restored(&mut self) {
+        if self.observers.refused.take().is_some() {
+            self.publish_statuses();
+        }
     }
 
     /// One committed state of an identity's load: the waiters of that run
@@ -424,7 +494,7 @@ impl<S: ClientStore + 'static> ClientRuntime<S> {
             self.fail(waiter.request_id.clone(), code, json!({ "code": code }));
         }
         if let Some(observer_id) = &registration.observer {
-            let mut snapshot = registration.snapshot(id, registration.status("stopped"));
+            let mut snapshot = registration.snapshot(id, registration.status("stopped", None));
             snapshot["closed"] = json!(true);
             self.events.push(Event::ObserverChanged {
                 observer_id: observer_id.clone(),
@@ -452,7 +522,10 @@ impl<S: ClientStore + 'static> ClientRuntime<S> {
             let Some(observer_id) = &registration.observer else {
                 continue;
             };
-            let status = registration.status(self.connection_status(&registration.stream));
+            let status = registration.status(
+                self.connection_status(&registration.stream),
+                self.observers.refused.as_ref(),
+            );
             if registration.published.as_ref() != Some(&status) {
                 changed.push((*id, observer_id.clone(), status));
             }
@@ -695,7 +768,7 @@ impl<S: ClientStore + 'static> ClientRuntime<S> {
                 );
             }
             if let Some(observer_id) = &registration.observer {
-                let mut snapshot = registration.snapshot(id, registration.status("stopped"));
+                let mut snapshot = registration.snapshot(id, registration.status("stopped", None));
                 snapshot["closed"] = json!(true);
                 self.events.push(Event::ObserverChanged {
                     observer_id: observer_id.clone(),

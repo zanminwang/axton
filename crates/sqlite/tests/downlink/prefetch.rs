@@ -161,6 +161,7 @@ impl Harness {
                         status: Some(401),
                         refusal: None,
                         retry: false,
+                        code: None,
                     }),
                 },
                 2,

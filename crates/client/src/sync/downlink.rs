@@ -228,18 +228,43 @@ impl Control {
         if !matches!(flight, Flight::Socket) {
             self.flights.remove(id);
         }
+        // A request answered `{"status", "body"}` with a non-2xx status failed,
+        // as a direct call's does: a refusal answered that way is one too.
+        let outcome = match (&flight, &outcome.value) {
+            (
+                Flight::Handshake(_) | Flight::Delta(_) | Flight::Push(_),
+                Some(serde_json::Value::Object(_)),
+            ) if outcome.ok => match crate::runtime::http_body(outcome) {
+                Ok(body) => EffectOutcome::success(serde_json::Value::String(body)),
+                Err(error) => EffectOutcome {
+                    ok: false,
+                    value: None,
+                    error: Some(error),
+                },
+            },
+            _ => outcome,
+        };
         if !outcome.ok {
+            // A credential refresh's failure is the application's, never a
+            // refusal of the connection.
             if let Some(error) = &outcome.error
-                && let (Some(status), Some(body)) = (error.status, &error.refusal)
+                && !matches!(flight, Flight::Refresh)
+                && let Some(super::refusal::Refusal { code, status, body }) =
+                    super::refusal::classify(error)
             {
                 let diagnostic = Diagnostic::Refused {
                     message: error.message.clone(),
                     status,
-                    body: serde_json::from_str(body)
-                        .unwrap_or_else(|_| serde_json::Value::String(body.clone())),
+                    body,
                 };
                 self.stop();
                 self.events.push(Event::Report { diagnostic });
+                // After `stop`, so it is the one job left: the runtime fails
+                // what waits on this connection's Bootstrap with the refusal.
+                self.jobs.push_back(StoreCommand::Refused {
+                    code,
+                    message: error.message.clone(),
+                });
                 return Ok(());
             }
             if outcome

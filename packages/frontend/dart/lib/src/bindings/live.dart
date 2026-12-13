@@ -12,12 +12,35 @@ import 'connection.dart';
 /// transport failed with a status carries one as its `cause`.
 class HttpFailure extends HttpException {
   final int statusCode;
-  HttpFailure(String what, this.statusCode, String body)
-    : super('$what failed: $statusCode $body');
+
+  /// The `code` of the answer's JSON body, if it has one. With
+  /// [statusCode] it is what tells the runtime a refusal that ends the
+  /// connection (403 `store.binding` or `stream.forbidden`, 426
+  /// `protocol.unsupported`) from a failure it retries; the message is never
+  /// read. A custom transport passes it to keep that distinction.
+  final String? code;
+  HttpFailure(String what, this.statusCode, String body, {String? code})
+    : code = code ?? bodyCode(body),
+      super('$what failed: $statusCode $body');
 
   /// The failure the runtime reported: its [message] and [statusCode].
-  HttpFailure.reported(super.message, this.statusCode);
+  HttpFailure.reported(super.message, this.statusCode) : code = null;
 }
+
+/// The string `code` of a JSON object body, if it has one.
+String? bodyCode(String body) {
+  try {
+    final decoded = jsonDecode(body);
+    return decoded is Map && decoded['code'] is String
+        ? decoded['code'] as String
+        : null;
+  } on FormatException {
+    return null;
+  }
+}
+
+/// The body `code` a transport error carries, if any.
+String? codeOf(Object error) => error is HttpFailure ? error.code : null;
 
 /// A response the server marked as an admission refusal
 /// (`axton-admission: refused`), with its body text. The runtime reports it

@@ -479,6 +479,10 @@ fn run(
     let mut control = None;
     let mut connects = BTreeMap::new();
     let mut refresh_broker = RefreshBroker::default();
+    // A refusal was reported since the last `connect`: the lanes' control and
+    // a direct call can both be refused before either hears of the other;
+    // the first report stops both and later ones are dropped.
+    let mut refused = false;
     while let Ok(mail) = mailbox.recv() {
         let (now, _) = facts();
         match mail {
@@ -514,17 +518,30 @@ fn run(
                     // Publish the sole runtimeClosed only after Closed + join.
                     events.retain(|event| !matches!(event, Event::RuntimeClosed));
                     if let Some(c) = &mut control {
-                        for event in &events {
-                            if let Event::TaskCompleted { request_id, ok, .. } = event
+                        let mut kept = Vec::with_capacity(events.len());
+                        for event in events {
+                            if let Event::TaskCompleted { request_id, ok, .. } = &event
                                 && let Some(refresh) = connects.remove(request_id)
                                 && *ok
                             {
+                                refused = false;
                                 c.set_refresh_auth(refresh);
                                 if let Err(error) = c.connect() {
                                     c.failed(error.to_string());
                                 }
                             }
+                            // A direct call's refusal stopped the runtime's
+                            // connection: stop the lanes too.
+                            if is_refusal(&event) {
+                                if refused {
+                                    continue;
+                                }
+                                refused = true;
+                                c.stop();
+                            }
+                            kept.push(event);
                         }
+                        events = kept;
                     }
                     outbox.publish(refresh_broker.filter(events));
                 }
@@ -544,7 +561,13 @@ fn run(
                     outbox.closed.store(true, Ordering::SeqCst);
                     if let Some(c) = &mut control {
                         c.stop();
-                        publish_control(c, &work_sender, &outbox, &mut refresh_broker);
+                        publish_control(
+                            c,
+                            &work_sender,
+                            &outbox,
+                            &mut refresh_broker,
+                            &mut refused,
+                        );
                     }
                     break;
                 }
@@ -570,7 +593,13 @@ fn run(
                         }
                     }
                     if let Some(c) = &mut control {
-                        publish_control(c, &work_sender, &outbox, &mut refresh_broker);
+                        publish_control(
+                            c,
+                            &work_sender,
+                            &outbox,
+                            &mut refresh_broker,
+                            &mut refused,
+                        );
                         for job in c.jobs() {
                             let _ = work_sender.send(Work::Store(job));
                         }
@@ -584,7 +613,13 @@ fn run(
                         if let Err(error) = c.receive(effect_id, outcome.clone(), now) {
                             c.network_error(error.to_string());
                         }
-                        publish_control(c, &work_sender, &outbox, &mut refresh_broker);
+                        publish_control(
+                            c,
+                            &work_sender,
+                            &outbox,
+                            &mut refresh_broker,
+                            &mut refused,
+                        );
                         for job in c.jobs() {
                             let _ = work_sender.send(Work::Store(job));
                         }
@@ -622,7 +657,7 @@ fn run(
             }
         }
         if let Some(c) = &mut control {
-            publish_control(c, &work_sender, &outbox, &mut refresh_broker);
+            publish_control(c, &work_sender, &outbox, &mut refresh_broker, &mut refused);
             for job in c.jobs() {
                 let _ = work_sender.send(Work::Store(job));
             }
@@ -639,24 +674,31 @@ fn publish_control(
     sender: &Sender<Work>,
     outbox: &Outbox,
     broker: &mut RefreshBroker,
+    refused: &mut bool,
 ) {
-    let events = control.events();
-    if events.iter().any(|e| {
-        matches!(
-            e,
-            Event::Report {
-                diagnostic: Diagnostic::Refused { .. }
-            }
-        )
-    }) {
-        let _ = sender.send(Work::Input(Mail::Input(Box::new(Input::Task {
-            request_id: "control:retire-admission".into(),
-            command: axton_client::runtime::Command::Connection {
-                event: axton_client::runtime::ConnectionEvent::Stop,
-            },
-        }))));
+    let mut events = control.events();
+    if events.iter().any(is_refusal) {
+        if *refused {
+            events.retain(|event| !is_refusal(event));
+        } else {
+            *refused = true;
+            let _ = sender.send(Work::Input(Mail::Input(Box::new(Input::Task {
+                request_id: "control:retire-admission".into(),
+                command: axton_client::runtime::Command::Connection {
+                    event: axton_client::runtime::ConnectionEvent::Stop,
+                },
+            }))));
+        }
     }
     outbox.publish(broker.filter(events));
+}
+fn is_refusal(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Report {
+            diagnostic: Diagnostic::Refused { .. }
+        }
+    )
 }
 struct WorkerExit(Sender<Mail>);
 impl Drop for WorkerExit {

@@ -390,8 +390,8 @@ struct HTTPTransport: Sendable {
   /// One request. 2xx answers the body as text. An answer marked
   /// `axton-admission: refused` fails with its status and body as the
   /// refusal, a 401 as "authentication expired", any other status with that
-  /// status; a transport error has no status. Cancelling the task cancels the
-  /// token call and the request.
+  /// status and its JSON body's `code`; a transport error has no status.
+  /// Cancelling the task cancels the token call and the request.
   func post(route: String, body: String) async -> EffectOutcome {
     guard let path = Self.path(route), let url = endpoint(path) else {
       return .failure("unknown route \(route)")
@@ -416,7 +416,8 @@ struct HTTPTransport: Sendable {
         credentials.refused(epoch)
         return .failure("authentication expired", status: 401)
       }
-      return .failure("\(route) failed: \(status) \(text)", status: status)
+      return .failure(
+        "\(route) failed: \(status) \(text)", status: status, code: EffectOutcome.code(of: text))
     } catch {
       return .failure(String(describing: error))
     }

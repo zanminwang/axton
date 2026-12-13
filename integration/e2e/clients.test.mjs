@@ -337,7 +337,15 @@ scenario(
     await other.op("wait", { handle: "o" });
     await y.op("watch");
     await until(() => y.rows?.[0]?.text === "after restart", "the pushed change", 30000);
-    record("live again after a server restart", y.statuses.at(-1).connection === "live");
+    // The change can arrive by the pull that follows the new handshake,
+    // before the new socket's acknowledgement publishes `live`: wait for it.
+    record(
+      "live again after a server restart",
+      await until(() => y.statuses.at(-1)?.connection === "live", "live again", 10000).then(
+        () => true,
+        () => false,
+      ),
+    );
   },
   { only: ["swift"] },
 );
@@ -366,4 +374,75 @@ scenario(
     );
   },
   { only: ["swift"], test: { todo: "AXTON-34 item 5: a failed socket never clears live" } },
+);
+
+/** What `promise` settled with, or "still waiting" after `ms`. */
+async function within(promise, ms) {
+  let timer;
+  const waiting = new Promise((resolve) => (timer = setTimeout(() => resolve("still waiting"), ms)));
+  try {
+    return await Promise.race([promise, waiting]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+/** The code `op` failed with within 10 s: never a wait for a refused connection. */
+async function refusal(driver, op) {
+  const answer = await within(driver.outcome(op), 10000);
+  return answer === "still waiting" ? answer : answer.ok ? "succeeded" : answer.error.code;
+}
+
+scenario(
+  "a refused Store: bootstrap throws the server's refusal instead of waiting",
+  [
+    ["a Stream that is not this user's", "stream.forbidden"],
+    ["again, at once", "stream.forbidden"],
+    ["a Store another user's session claimed", "store.binding"],
+  ],
+  async (c, record) => {
+    const x = await c.open(undefined, { stream: "User:other-user" });
+    record("a Stream that is not this user's", await refusal(x, "bootstrap"));
+    record("again, at once", await refusal(x, "bootstrap"));
+    // Connecting binds the file's Store to this user; its first pull is held,
+    // so nothing is loaded before the process ends.
+    const path = join(c.dir, "claimed.sqlite");
+    const stores = await c.backend.call("stores");
+    const pull = c.proxy.holdRequest((exchange) => exchange.path.endsWith("/sync/pull"));
+    const y = await c.open(undefined, { path });
+    // Never answered: the process is killed while it waits.
+    y.outcome("bootstrap").catch(() => {});
+    await pull.arrived;
+    await until(async () => (await c.backend.call("stores")) === stores + 1, "the Store bound");
+    await y.kill();
+    // Another user signs in on the same file.
+    const z = await c.open(undefined, { path, credentialFile: undefined, token: "other-user.1" });
+    record("a Store another user's session claimed", await refusal(z, "bootstrap"));
+  },
+);
+
+// The gate's probe: the refusal first comes back on a Query while the
+// handshake is still out and a Bootstrap waits. The direct call stops the
+// connection as the lanes would, so the Bootstrap does not wait for ever.
+scenario(
+  "a refusal that first comes back on a Query fails the waiting bootstrap",
+  [
+    ["the Query", "failed"],
+    ["the waiting bootstrap", "stream.forbidden"],
+    ["again, at once", "stream.forbidden"],
+  ],
+  async (c, record) => {
+    const handshake = c.proxy.holdRequest((exchange) => exchange.path.endsWith("/sync/handshake"));
+    const x = await c.open(undefined, { stream: "User:other-user" });
+    await handshake.arrived;
+    const waiting = x.outcome("bootstrap");
+    const found = await within(x.outcome("find", { key: "entry-1" }), 10000);
+    record("the Query", found === "still waiting" ? found : found.ok ? "succeeded" : "failed");
+    const answer = await within(waiting, 10000);
+    record(
+      "the waiting bootstrap",
+      answer === "still waiting" ? answer : answer.ok ? "succeeded" : answer.error.code,
+    );
+    record("again, at once", await refusal(x, "bootstrap"));
+    handshake.release();
+  },
 );

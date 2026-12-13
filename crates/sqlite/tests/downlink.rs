@@ -1187,6 +1187,7 @@ fn terminal_admission_refusal_cancels_control_without_auth_or_backoff() {
                     status: Some(426),
                     retry: false,
                     refusal: Some("{\"minimumBuild\":7}".into()),
+                    code: None,
                 }),
             },
             1,
@@ -1206,11 +1207,163 @@ fn terminal_admission_refusal_cancels_control_without_auth_or_backoff() {
             ..
         }
     )));
-    assert!(control.jobs().is_empty());
+    // The one job left tells the runtime to fail what waits on Bootstrap.
+    let jobs = control.jobs();
+    assert_eq!(jobs.len(), 1);
+    assert!(matches!(
+        &jobs[0],
+        axton_client::sync::StoreCommand::Guarded { command, .. }
+            if matches!(&**command, axton_client::sync::StoreCommand::Refused { code, .. } if code == "connection.refused")
+    ));
     assert_eq!(
         serde_json::to_value(c.store_status().unwrap()).unwrap(),
         serde_json::to_value(status).unwrap()
     );
+}
+
+/// A 403 `store.binding` or `stream.forbidden` is a refusal too: the Store is
+/// bound elsewhere or the Stream is not this principal's. Its code comes from
+/// the body in the host's message. Any other 403 is retried.
+#[test]
+fn a_403_binding_refuses_by_its_code_but_an_application_403_or_a_refresh_does_not() {
+    use axton_client::{
+        runtime::{Diagnostic, EffectError, EffectOutcome, Event, Operation},
+        sync::{Control, StoreCommand},
+    };
+    let d = tempfile::tempdir().unwrap();
+    let mut c = client(&d.path().join("db"));
+    let status = c.store_status().unwrap();
+    let effect = |control: &mut Control, route: Option<&str>| {
+        control
+            .events()
+            .iter()
+            .find_map(|e| match e {
+                Event::Effect {
+                    effect_id,
+                    operation,
+                } if route
+                    .is_none_or(|r| serde_json::to_value(operation).unwrap()["route"] == r)
+                    && !matches!(operation, Operation::Timer { .. }) =>
+                {
+                    Some(effect_id.clone())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    // The message never says what was refused: the status and code decide.
+    let forbidden = |code: &str| EffectOutcome {
+        ok: false,
+        value: None,
+        error: Some(EffectError {
+            message: "refused".into(),
+            status: Some(403),
+            retry: false,
+            refusal: None,
+            code: Some(code.into()),
+        }),
+    };
+
+    let mut control = Control::new(status.clone());
+    control.connect().unwrap();
+    let id = effect(&mut control, Some("handshake"));
+    control.receive(&id, forbidden("store.binding"), 1).unwrap();
+    let events = control.events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Report { diagnostic: Diagnostic::Refused { status: 403, body, .. } }
+            if body["code"] == "store.binding"
+    )));
+    assert!(!events.iter().any(|e| matches!(e, Event::Effect { .. })));
+    let jobs = control.jobs();
+    assert!(matches!(
+        &jobs[..],
+        [StoreCommand::Guarded { command, .. }]
+            if matches!(&**command, StoreCommand::Refused { code, .. } if code == "store.binding")
+    ));
+
+    // A host may answer `{"status", "body"}`: a 403 answered so refuses too.
+    let mut control = Control::new(status.clone());
+    control.connect().unwrap();
+    let id = effect(&mut control, Some("handshake"));
+    control
+        .receive(
+            &id,
+            EffectOutcome::success(serde_json::json!({
+                "status": 403, "body": "{\"code\":\"stream.forbidden\"}"
+            })),
+            1,
+        )
+        .unwrap();
+    assert!(control.events().iter().any(|e| matches!(
+        e,
+        Event::Report { diagnostic: Diagnostic::Refused { status: 403, body, .. } }
+            if body["code"] == "stream.forbidden"
+    )));
+
+    // An application's own 403 is retried.
+    let mut control = Control::new(status.clone());
+    control.connect().unwrap();
+    let id = effect(&mut control, Some("handshake"));
+    control
+        .receive(&id, forbidden("client.owner_mismatch"), 1)
+        .unwrap();
+    let events = control.events();
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        Event::Report {
+            diagnostic: Diagnostic::Refused { .. }
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Effect {
+            operation: Operation::Timer { .. },
+            ..
+        }
+    )));
+
+    // A refresh the application failed is never a refusal, even one shaped
+    // like the server's binding refusal: it is retried.
+    let mut control = Control::new(status);
+    control.set_refresh_auth(true);
+    control.connect().unwrap();
+    let id = effect(&mut control, Some("handshake"));
+    control
+        .receive(
+            &id,
+            EffectOutcome {
+                ok: false,
+                value: None,
+                error: Some(EffectError {
+                    message: "authentication expired".into(),
+                    status: Some(401),
+                    retry: false,
+                    refusal: None,
+                    code: None,
+                }),
+            },
+            1,
+        )
+        .unwrap();
+    let refresh = effect(&mut control, None);
+    control
+        .receive(&refresh, forbidden("store.binding"), 2)
+        .unwrap();
+    let events = control.events();
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        Event::Report {
+            diagnostic: Diagnostic::Refused { .. }
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Effect {
+            operation: Operation::Timer { .. },
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -1556,6 +1709,7 @@ fn background_network_failures_keep_status_during_retry_and_auth_refresh() {
                         status: Some(status),
                         refusal: None,
                         retry: false,
+                        code: None,
                     }),
                 },
                 1,
@@ -1950,6 +2104,7 @@ fn pull_parked_for_auth_refresh_is_not_resent_after_a_generation_upgrade() {
                     status: Some(401),
                     refusal: None,
                     retry: false,
+                    code: None,
                 }),
             },
             1,

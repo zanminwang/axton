@@ -73,6 +73,7 @@ impl Failure {
                     message: TIMED_OUT.into(),
                     status: None,
                     refusal: None,
+                    code: None,
                     retry: false,
                 }),
             ),

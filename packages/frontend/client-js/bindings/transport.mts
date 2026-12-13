@@ -29,8 +29,9 @@ export function clientHeaders(
   return checked;
 }
 /**
- * A non-2xx answer as an error carrying its `status`; an answer marked as an
- * admission refusal also carries its body as `refusal`.
+ * A non-2xx answer as an error carrying its `status` and its `body`, whose
+ * `code` the runtime reads; an answer marked as an admission refusal also
+ * carries its body as `refusal`.
  */
 export function responseError(
   what: string,
@@ -40,7 +41,7 @@ export function responseError(
 ): Error {
   return Object.assign(
     Error(`${what} failed: ${status} ${text}`),
-    refused ? { status, refusal: text } : { status },
+    refused ? { status, body: text, refusal: text } : { status, body: text },
   );
 }
 /** Transport for a backend started with `listen`. Errors carry `status` so `refreshAuth` can react to 401, and `refusal` when the server refused admission. */

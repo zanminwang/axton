@@ -23,7 +23,10 @@ Map<String, Object?> emptyHandshake(Map body) => {
   'head': 0,
   'projectionGeneration': '1',
 };
-Map<String, Object?> deliveryPage(Map body, [List<Object?> changes = const []]) {
+Map<String, Object?> deliveryPage(
+  Map body, [
+  List<Object?> changes = const [],
+]) {
   final unit = {'index': 0, 'through': body['through'], 'changes': changes};
   final manifest = {
     'through': body['through'],
@@ -66,13 +69,16 @@ Map<String, Object?> deliveryPage(Map body, [List<Object?> changes = const []]) 
   };
 }
 
-Map<String, Object?> readResponse(Map body, Object? result, List<Object?> records) =>
-    {
-      ...contextOf(body),
-      'requestId': body['requestId'],
-      'outcome': {'kind': 'succeeded', 'result': result},
-      'records': records,
-    };
+Map<String, Object?> readResponse(
+  Map body,
+  Object? result,
+  List<Object?> records,
+) => {
+  ...contextOf(body),
+  'requestId': body['requestId'],
+  'outcome': {'kind': 'succeeded', 'result': result},
+  'records': records,
+};
 
 Map<String, Object?> emptyPull(Map body) => body.containsKey('materialization')
     ? deliveryPage(body)

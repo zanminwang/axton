@@ -12,6 +12,8 @@ import { createExample } from "../fixtures/round-trip/server.mts";
 const port = Number(process.env.PORT ?? 0);
 const credentialFile = process.env.AXTON_CREDENTIAL_FILE!;
 const viewer = "demo-user";
+// A second signed-in user, for a Store that belongs to someone else.
+const viewers = [viewer, "other-user"];
 let generation = Number(process.env.AXTON_CREDENTIAL_GENERATION ?? 1);
 const refused: string[] = [];
 
@@ -22,7 +24,8 @@ const app = await createExample({
       typeof header === "string" && header.startsWith("Bearer ")
         ? header.slice("Bearer ".length).trim()
         : "";
-    if (credential === `${viewer}.${generation}`) return viewer;
+    const signedIn = viewers.find((v) => credential === `${v}.${generation}`);
+    if (signedIn) return signedIn;
     refused.push(credential);
     return null;
   },
@@ -41,6 +44,13 @@ const ops: Record<string, (message: any) => Promise<unknown> | unknown> = {
     return (await app.db.entry.findUnique({ where: { id: key } })) ?? null;
   },
   handlerCalls: () => app.handlerCalls,
+  /** How many Stores the server has bound to a principal. */
+  async stores() {
+    const [{ n }] = await app.db.$queryRawUnsafe<{ n: number }[]>(
+      "SELECT count(*)::int AS n FROM axton_store",
+    );
+    return n;
+  },
   refused: () => refused,
   async rotate() {
     generation += 1;

@@ -6,6 +6,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  AdmissionRefused,
   AxtonReport,
   Effects,
   PrerequisiteRetry,
@@ -915,5 +916,74 @@ test("reset wakes the existing connection under a new Store incarnation", async 
   } finally {
     await client?.close();
     await rm(directory,{recursive:true,force:true});
+  }
+});
+
+// A custom Transport decides refusals by `status` and the body's `code`, not
+// by its message (crates/client/src/sync/refusal.rs): a terminal refusal
+// rejects `bootstrap()` at once, anything else is retried.
+test("a custom transport's refusal rejects bootstrap by status and code, never by message", async () => {
+  const within = (promise, ms) => {
+    let timer;
+    return Promise.race([
+      promise.then(() => "succeeded", (error) => error.details?.code ?? error.code ?? error.message),
+      new Promise((resolve) => (timer = setTimeout(() => resolve("still waiting"), ms))),
+    ]).finally(() => clearTimeout(timer));
+  };
+  const cases = [
+    ["store.binding as code", { status: 403, code: "store.binding" }, "store.binding"],
+    ["stream.forbidden as body", { status: 403, body: '{"code":"stream.forbidden"}' }, "stream.forbidden"],
+    ["protocol.unsupported", { status: 426, code: "protocol.unsupported" }, "protocol.unsupported"],
+    ["an application's 403", { status: 403, code: "client.owner_mismatch" }, "still waiting"],
+    ["a proxy's 403", { status: 403, body: "<html>Forbidden</html>" }, "still waiting"],
+    ["store.binding in the message only", { status: 403 }, "still waiting"],
+  ];
+  for (const [name, fields, expected] of cases) {
+    const directory = await mkdtemp(join(tmpdir(), "axton-custom-refusal-"));
+    const Client = createClient(native, Transaction, () => ({
+      push: async (kind, text) => {
+        if (kind === "handshake")
+          throw Object.assign(Error('handshake failed: 403 {"code":"store.binding"}'), fields);
+        return emptyPull(text);
+      },
+      open() {},
+    }));
+    const client = await openStore(Client, { path: join(directory, "db"), schema: await entrySchema() });
+    try {
+      const errors = [];
+      await client.connect({ url: "http://unused", token: "token" }, { onError: (error) => errors.push(error) });
+      assert.equal(await within(client.bootstrap(), 2000), expected, name);
+      if (expected !== "still waiting") {
+        assert.equal(await within(client.bootstrap(), 500), expected, `${name}: again, at once`);
+        assert.equal(errors.filter((e) => e instanceof AdmissionRefused).length, 1, `${name}: reported once`);
+      }
+    } finally {
+      await client.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+});
+
+// The core refuses, for every client, a Stream that spells a UUID in
+// uppercase: the server compares Streams exactly.
+test("a Stream spelling a UUID in uppercase is refused when the Store opens", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "axton-stream-case-"));
+  const Client = createClient(native, Transaction, () => ({ push: async () => { throw Error("offline"); }, open() {} }));
+  const uuid = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+  try {
+    for (const stream of [`User:${uuid.toUpperCase()}`, `User:${uuid.slice(0, 35)}D`]) {
+      await assert.rejects(
+        openStore(Client, { path: join(directory, "refused.sqlite"), schema: await entrySchema(), stream }),
+        /uppercase/,
+        stream,
+      );
+    }
+    const accepted = ["Team-A", "User:ABCDEF", `User:${uuid}`, `Key:${uuid.toUpperCase()}AB`];
+    for (const [index, stream] of accepted.entries()) {
+      const client = await openStore(Client, { path: join(directory, `${index}.sqlite`), schema: await entrySchema(), stream });
+      await client.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
 });

@@ -68,6 +68,11 @@ const ops: Record<string, (request: any) => Promise<unknown>> = {
   async query() {
     return sorted(await opened().models.entry.query());
   },
+  /** The server's `FindEntry` Query, not stored: a direct call. */
+  async find({ key }) {
+    const found = await opened().queries.findEntry({ id: key }, { store: false });
+    return found.entry ? row(found.entry) : null;
+  },
   async edit({ key, text, handle }) {
     calls.set(
       handle,

@@ -24,7 +24,13 @@ export type EffectOutcome =
   | { ok: true; value?: unknown }
   | {
       ok: false;
-      error: { message: string; status?: number; retry?: boolean };
+      error: {
+        message: string;
+        status?: number;
+        refusal?: string;
+        code?: string;
+        retry?: boolean;
+      };
     };
 
 export type BridgeEventType =

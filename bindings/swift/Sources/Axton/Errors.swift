@@ -17,6 +17,9 @@ public struct AxtonError: Error, Sendable, Hashable, CustomStringConvertible {
     public static let storeBinding: Code = "store.binding"
     /// The server refused the connection: the Stream is not the signed-in user's.
     public static let streamForbidden: Code = "stream.forbidden"
+    /// The server does not support this client's protocol: the application
+    /// must be updated (show "update required"; reconnecting cannot help).
+    public static let protocolUnsupported: Code = "protocol.unsupported"
     /// The server refused the connection and named no code.
     public static let connectionRefused: Code = "connection.refused"
     /// Swift-side: a value did not have the shape its type decodes.

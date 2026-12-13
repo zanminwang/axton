@@ -1187,6 +1187,7 @@ fn terminal_admission_refusal_cancels_control_without_auth_or_backoff() {
                     status: Some(426),
                     retry: false,
                     refusal: Some("{\"minimumBuild\":7}".into()),
+                    code: None,
                 }),
             },
             1,
@@ -1224,7 +1225,7 @@ fn terminal_admission_refusal_cancels_control_without_auth_or_backoff() {
 /// bound elsewhere or the Stream is not this principal's. Its code comes from
 /// the body in the host's message. Any other 403 is retried.
 #[test]
-fn a_403_refuses_like_an_admission_refusal_but_a_refresh_403_does_not() {
+fn a_403_binding_refuses_by_its_code_but_an_application_403_or_a_refresh_does_not() {
     use axton_client::{
         runtime::{Diagnostic, EffectError, EffectOutcome, Event, Operation},
         sync::{Control, StoreCommand},
@@ -1250,27 +1251,23 @@ fn a_403_refuses_like_an_admission_refusal_but_a_refresh_403_does_not() {
             })
             .unwrap()
     };
-    let forbidden = |message: &str| EffectOutcome {
+    // The message never says what was refused: the status and code decide.
+    let forbidden = |code: &str| EffectOutcome {
         ok: false,
         value: None,
         error: Some(EffectError {
-            message: message.into(),
+            message: "refused".into(),
             status: Some(403),
             retry: false,
             refusal: None,
+            code: Some(code.into()),
         }),
     };
 
     let mut control = Control::new(status.clone());
     control.connect().unwrap();
     let id = effect(&mut control, Some("handshake"));
-    control
-        .receive(
-            &id,
-            forbidden("handshake failed: 403 {\"code\":\"store.binding\"}"),
-            1,
-        )
-        .unwrap();
+    control.receive(&id, forbidden("store.binding"), 1).unwrap();
     let events = control.events();
     assert!(events.iter().any(|e| matches!(
         e,
@@ -1285,16 +1282,31 @@ fn a_403_refuses_like_an_admission_refusal_but_a_refresh_403_does_not() {
             if matches!(&**command, StoreCommand::Refused { code, .. } if code == "store.binding")
     ));
 
-    // An application's own 403 is retried.
+    // A host may answer `{"status", "body"}`: a 403 answered so refuses too.
     let mut control = Control::new(status.clone());
     control.connect().unwrap();
     let id = effect(&mut control, Some("handshake"));
     control
         .receive(
             &id,
-            forbidden("handshake failed: 403 {\"code\":\"client.owner_mismatch\"}"),
+            EffectOutcome::success(serde_json::json!({
+                "status": 403, "body": "{\"code\":\"stream.forbidden\"}"
+            })),
             1,
         )
+        .unwrap();
+    assert!(control.events().iter().any(|e| matches!(
+        e,
+        Event::Report { diagnostic: Diagnostic::Refused { status: 403, body, .. } }
+            if body["code"] == "stream.forbidden"
+    )));
+
+    // An application's own 403 is retried.
+    let mut control = Control::new(status.clone());
+    control.connect().unwrap();
+    let id = effect(&mut control, Some("handshake"));
+    control
+        .receive(&id, forbidden("client.owner_mismatch"), 1)
         .unwrap();
     let events = control.events();
     assert!(!events.iter().any(|e| matches!(
@@ -1311,7 +1323,8 @@ fn a_403_refuses_like_an_admission_refusal_but_a_refresh_403_does_not() {
         }
     )));
 
-    // A refresh the application's provider refused with 403 is retried.
+    // A refresh the application failed is never a refusal, even one shaped
+    // like the server's binding refusal: it is retried.
     let mut control = Control::new(status);
     control.set_refresh_auth(true);
     control.connect().unwrap();
@@ -1327,6 +1340,7 @@ fn a_403_refuses_like_an_admission_refusal_but_a_refresh_403_does_not() {
                     status: Some(401),
                     retry: false,
                     refusal: None,
+                    code: None,
                 }),
             },
             1,
@@ -1334,7 +1348,7 @@ fn a_403_refuses_like_an_admission_refusal_but_a_refresh_403_does_not() {
         .unwrap();
     let refresh = effect(&mut control, None);
     control
-        .receive(&refresh, forbidden("credential refused (403)"), 2)
+        .receive(&refresh, forbidden("store.binding"), 2)
         .unwrap();
     let events = control.events();
     assert!(!events.iter().any(|e| matches!(
@@ -1695,6 +1709,7 @@ fn background_network_failures_keep_status_during_retry_and_auth_refresh() {
                         status: Some(status),
                         refusal: None,
                         retry: false,
+                        code: None,
                     }),
                 },
                 1,
@@ -2089,6 +2104,7 @@ fn pull_parked_for_auth_refresh_is_not_resent_after_a_generation_upgrade() {
                     status: Some(401),
                     refusal: None,
                     retry: false,
+                    code: None,
                 }),
             },
             1,

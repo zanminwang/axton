@@ -54,8 +54,55 @@ pub struct StoreStatus {
     pub bootstrap_cursor: Option<u64>,
     pub cursor: Option<u64>,
 }
+/// Refuse a Stream that spells a UUID in uppercase. Streams are compared
+/// exactly, by the server and by an application's `authorizeStream`, and
+/// UUIDs are lowercase everywhere else (the core canonicalises `uuid` fields,
+/// JavaScript, Dart and Postgres write them so): `User:<UUID>` built from
+/// Swift's `uuidString` would be refused by the server as another user's.
+/// A UUID is five runs of hex digits, 8-4-4-4-12, joined by single hyphens,
+/// that no other letter or digit touches: in a longer token (more digits, or
+/// a letter against it) it is not a UUID. Hyphens around it are separators.
+pub fn check_stream_case(stream: &str) -> Result<()> {
+    let bytes = stream.as_bytes();
+    // Every maximal run of hex digits, as (start, end).
+    let mut runs = vec![];
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            runs.push((start, i));
+        } else {
+            i += 1;
+        }
+    }
+    for window in runs.windows(5) {
+        let lengths: Vec<usize> = window.iter().map(|(start, end)| end - start).collect();
+        let joined = window
+            .windows(2)
+            .all(|pair| pair[1].0 == pair[0].1 + 1 && bytes[pair[0].1] == b'-');
+        let (first, last) = (window[0].0, window[4].1);
+        let touched = (first > 0 && bytes[first - 1].is_ascii_alphanumeric())
+            || (last < bytes.len() && bytes[last].is_ascii_alphanumeric());
+        let uuid = &stream[first..last];
+        if lengths == [8, 4, 4, 4, 12]
+            && joined
+            && !touched
+            && uuid.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return Err(invalid(format!(
+                "Stream \"{stream}\" spells a UUID in uppercase ({uuid}); Streams are compared \
+                 exactly and UUIDs are lowercase: lowercase it"
+            )));
+        }
+    }
+    Ok(())
+}
 pub fn admit<S: ClientStore>(store: &mut S, stream: &str) -> Result<bool> {
     axton_core::check_stream(stream)?;
+    check_stream_case(stream)?;
     let names = store
         .query(
             "SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'axton_%'",
@@ -366,5 +413,36 @@ impl<S: ClientStore> Engine<'_, S> {
             &[json!(materialization)],
         )?;
         self.clear_delivery_staging()
+    }
+}
+
+#[cfg(test)]
+mod stream_case {
+    use super::check_stream_case;
+    #[test]
+    fn only_a_uuid_spelled_in_uppercase_is_refused() {
+        for refused in [
+            "User:0F8FAD5B-D9CB-469F-A165-70867728950E",
+            "User:0f8fad5b-d9cb-469f-a165-70867728950E",
+            "0F8FAD5B-D9CB-469F-A165-70867728950E",
+            "Team:x/0F8FAD5B-D9CB-469F-A165-70867728950E/inbox",
+            "user-0F8FAD5B-D9CB-469F-A165-70867728950E",
+            "AB-0F8FAD5B-D9CB-469F-A165-70867728950E-AB",
+        ] {
+            assert!(check_stream_case(refused).is_err(), "{refused}");
+        }
+        for accepted in [
+            "Team-A",
+            "User:ABCDEF",
+            "User:0f8fad5b-d9cb-469f-a165-70867728950e",
+            // Longer hex tokens that contain a UUID-shaped run.
+            "Key:0F8FAD5B-D9CB-469F-A165-70867728950EAB",
+            "Key:AB0F8FAD5B-D9CB-469F-A165-70867728950E",
+            "Key:X0F8FAD5B-D9CB-469F-A165-70867728950E",
+            "Key:0F8FAD5B-D9CB-469F-A165-70867728950EX",
+            "0123456789ABCDEF0123456789ABCDEF",
+        ] {
+            assert!(check_stream_case(accepted).is_ok(), "{accepted}");
+        }
     }
 }

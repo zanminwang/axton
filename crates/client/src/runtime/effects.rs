@@ -37,12 +37,13 @@ pub(super) enum Waiter {
 /// The HTTP answer's body, or why the request failed. A success value is
 /// `{"status", "body"}` (a non-2xx status is a failure with that status) or
 /// a bare body string.
-pub(super) fn http_body(outcome: EffectOutcome) -> std::result::Result<String, EffectError> {
+pub(crate) fn http_body(outcome: EffectOutcome) -> std::result::Result<String, EffectError> {
     if !outcome.ok {
         return Err(outcome.error.unwrap_or_else(|| EffectError {
             message: "request failed".into(),
             status: None,
             refusal: None,
+            code: None,
             retry: false,
         }));
     }
@@ -54,10 +55,15 @@ pub(super) fn http_body(outcome: EffectOutcome) -> std::result::Result<String, E
                 .and_then(Value::as_u64)
                 .and_then(|s| u16::try_from(s).ok());
             if let Some(status) = status.filter(|s| !(200..300).contains(s)) {
+                let code = answer
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .and_then(crate::sync::refusal::body_code);
                 return Err(EffectError {
                     message: format!("HTTP {status}"),
                     status: Some(status),
                     refusal: None,
+                    code,
                     retry: false,
                 });
             }
@@ -67,6 +73,7 @@ pub(super) fn http_body(outcome: EffectOutcome) -> std::result::Result<String, E
                     message: "invalid HTTP result: body must be a string".into(),
                     status,
                     refusal: None,
+                    code: None,
                     retry: false,
                 }),
             }
@@ -75,19 +82,18 @@ pub(super) fn http_body(outcome: EffectOutcome) -> std::result::Result<String, E
             message: "invalid HTTP result".into(),
             status: None,
             refusal: None,
+            code: None,
             retry: false,
         }),
     }
 }
 
-/// The admission refusal a failed effect carries: a `refusal` body together
-/// with the status it was answered with. Either alone is an ordinary failure.
-fn admission_refusal(outcome: &EffectOutcome) -> Option<EffectError> {
-    outcome
-        .error
-        .as_ref()
-        .filter(|error| !outcome.ok && error.status.is_some() && error.refusal.is_some())
-        .cloned()
+/// The refusal a direct call's answer is (`sync::refusal`), whether the
+/// host failed the effect or answered `{"status", "body"}`.
+fn refusal(outcome: &EffectOutcome) -> Option<(EffectError, crate::sync::refusal::Refusal)> {
+    let error = http_body(outcome.clone()).err()?;
+    let refusal = crate::sync::refusal::classify(&error)?;
+    Some((error, refusal))
 }
 
 impl<S: ClientStore + 'static> ClientRuntime<S> {
@@ -135,13 +141,12 @@ impl<S: ClientStore + 'static> ClientRuntime<S> {
         now: u64,
         entropy: u64,
     ) {
-        if let Some(error) = admission_refusal(&outcome)
-            && matches!(
-                self.effects.get(&effect_id),
-                Some(EffectKind::DirectHttp { .. })
-            )
+        if matches!(
+            self.effects.get(&effect_id),
+            Some(EffectKind::DirectHttp { .. })
+        ) && let Some((error, refusal)) = refusal(&outcome)
         {
-            return self.refused(&effect_id, error);
+            return self.refused(&effect_id, error, refusal);
         }
         if matches!(
             self.effects.get(&effect_id),
@@ -164,15 +169,23 @@ impl<S: ClientStore + 'static> ClientRuntime<S> {
         }
     }
 
-    /// The server refused this client's admission on one of the connection's
-    /// requests. That answers the client, not the request: it is reported
-    /// once and the connection stops as `stop` stops it - no credential
-    /// refresh, no backoff, no reconnect. The direct call whose request was
-    /// refused fails with the refusal as its cause, every other call still
-    /// out fails unavailable, and the frozen batch, Load pages and
-    /// subscriptions stay for a later `connect`. Results of the requests the
-    /// stop abandoned are fenced like any cancelled effect's.
-    fn refused(&mut self, effect_id: &str, error: EffectError) {
+    /// The server refused the connection (`sync::refusal`) on a direct
+    /// call's request. That answers the client, not the request: it stops
+    /// the connection as a refusal on the lanes does - reported once, no
+    /// credential refresh, no backoff, no reconnect. The direct call whose
+    /// request was refused fails with the refusal as its cause, every other
+    /// call still out or waiting for the Store's first commit fails
+    /// unavailable, and every Bootstrap fails with the refusal's code until
+    /// the next `connect`. The frozen batch, Load pages and subscriptions
+    /// stay for that `connect`. Results of the requests the stop abandoned
+    /// are fenced like any cancelled effect's; the actor stops the lanes'
+    /// control when it sees the report.
+    fn refused(
+        &mut self,
+        effect_id: &str,
+        error: EffectError,
+        refusal: crate::sync::refusal::Refusal,
+    ) {
         let Some(kind) = self.effects.remove(effect_id) else {
             return;
         };
@@ -182,16 +195,14 @@ impl<S: ClientStore + 'static> ClientRuntime<S> {
         if self.connection.is_none() {
             return;
         }
-        let (Some(status), Some(body)) = (error.status, error.refusal) else {
-            return;
-        };
-        let body = serde_json::from_str(&body).unwrap_or(Value::String(body));
         self.report(Diagnostic::Refused {
-            message: error.message,
-            status,
-            body,
+            message: error.message.clone(),
+            status: refusal.status,
+            body: refusal.body,
         });
+        self.release_initial_reads(false);
         self.stop_lanes();
+        self.refuse_bootstraps(refusal.code, error.message);
     }
 
     /// Share one credential refresh across direct callers.
@@ -223,6 +234,7 @@ impl<S: ClientStore + 'static> ClientRuntime<S> {
                 message: "refreshAuth failed".into(),
                 status: None,
                 refusal: None,
+                code: None,
                 retry: false,
             })
         });

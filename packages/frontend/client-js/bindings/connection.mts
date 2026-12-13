@@ -3,7 +3,14 @@ import type { RecordValue } from "../api/values.mts";
 
 /** The five backend routes emitted by the runtime's HTTP effects. */
 export type HttpRoute = "handshake" | "push" | "pull" | "action" | "fetch";
-/** One HTTP POST: `kind` is the route; an unknown route must be refused. Errors carry `status` when the server answered. */
+/**
+ * One HTTP POST: `kind` is the route; an unknown route must be refused.
+ * Errors carry `status` when the server answered, and the `code` of the
+ * answer's JSON body (or the `body` text itself, which is read for its
+ * `code`): with `status` it tells a refusal that ends the connection (403
+ * `store.binding` or `stream.forbidden`, 426 `protocol.unsupported`) from a
+ * failure the runtime retries. The message text is never read.
+ */
 export type Transport = (
   kind: HttpRoute,
   body: string,
@@ -76,11 +83,12 @@ export class AxtonReport extends Error {
 
 /**
  * The server refused this client's admission: `status` and `body` are what
- * the backend's `admit` answered, or a 403 (`store.binding`,
- * `stream.forbidden`) (`body` is the response text when it is not JSON).
- * Handed to `onError` once; the connection has stopped and retries nothing,
- * and `bootstrap()` rejects with the refusal's code. Connect again, with other
- * `headers`, to try again.
+ * the backend's `admit` answered, a 403 (`store.binding`, `stream.forbidden`)
+ * or a 426 `protocol.unsupported` (`body` is the response text when it is not
+ * JSON, `{code}` for the last three). Handed to `onError` once, whichever
+ * request it came back on; the connection has stopped and retries nothing,
+ * and `bootstrap()` rejects with the refusal's code until you connect again.
+ * Connect again, with other `headers`, to try again.
  */
 export class AdmissionRefused extends Error {
   readonly status: number;
@@ -138,22 +146,46 @@ export function reason(thrown: unknown): string {
   }
 }
 /**
- * A failed effect: its message, the HTTP status it carried if any, and the
- * body of an admission refusal.
+ * A failed effect: its message, the HTTP status it carried if any, the body
+ * of an admission refusal, and the `code` of the answer's body - the error's
+ * own `code`, else read from its `body` text. Only with a status does the
+ * runtime read the code, so a Node system error's `code` changes nothing.
  */
 function failure(error: unknown): EffectOutcome {
-  const { status, refusal } = (error ?? {}) as {
+  const { status, refusal, code, body } = (error ?? {}) as {
     status?: unknown;
     refusal?: unknown;
+    code?: unknown;
+    body?: unknown;
   };
+  const named =
+    typeof code === "string"
+      ? code
+      : typeof body === "string"
+        ? bodyCode(body)
+        : undefined;
   return {
     ok: false,
     error: {
       message: reason(error),
       ...(typeof status === "number" ? { status } : {}),
       ...(typeof refusal === "string" ? { refusal } : {}),
+      ...(typeof status === "number" && named !== undefined
+        ? { code: named }
+        : {}),
     },
   };
+}
+/** The string `code` of a JSON object body, if it has one. */
+export function bodyCode(body: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (typeof parsed !== "object" || parsed === null) return undefined;
+    const code = (parsed as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

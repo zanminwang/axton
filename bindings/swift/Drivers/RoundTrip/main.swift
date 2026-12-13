@@ -207,6 +207,10 @@ actor Serve {
         ?? NSNull()
     case "query":
       return try await opened().models.entry.query().sorted { $0.id < $1.id }.map(row)
+    case "find":
+      // The server's `FindEntry` Query, not stored: a direct call.
+      return try await opened().queries.findEntry(id: try string(request, "key"), store: false).entry.map(row)
+        ?? NSNull()
     case "edit":
       let call = try await opened().mutations.editEntry(
         EditEntryInput(

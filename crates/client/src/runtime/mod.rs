@@ -5,6 +5,7 @@
 mod commands;
 mod direct;
 mod effects;
+pub(crate) use effects::http_body;
 mod lanes;
 mod observers;
 mod prerequisites;

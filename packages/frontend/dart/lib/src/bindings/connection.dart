@@ -35,10 +35,12 @@ class AuthenticationExpired implements Exception {
 }
 
 /// The server refused this client's admission: [status] and [body] are what
-/// the backend's `admit` answered, or a 403 (`store.binding`,
-/// `stream.forbidden`) ([body] is the response text when it is not JSON).
-/// Handed to `onError` once; the connection has stopped and retries nothing,
-/// and `bootstrap()` fails with the refusal's code. Connect again, with other
+/// the backend's `admit` answered, a 403 (`store.binding`,
+/// `stream.forbidden`) or a 426 `protocol.unsupported` ([body] is the
+/// response text when it is not JSON, `{code}` for the last three). Handed to
+/// `onError` once, whichever request it came back on; the connection has
+/// stopped and retries nothing, and `bootstrap()` fails with the refusal's
+/// code until you connect again. Connect again, with other
 /// [SyncServer.headers], to try again.
 class AdmissionRefused implements Exception {
   const AdmissionRefused(this.status, this.body, [this.message = '']);
@@ -334,6 +336,7 @@ class RuntimeConnection {
           _message(error),
           status: statusOf(error),
           refusal: refusalOf(error),
+          code: codeOf(error),
         );
       },
     );

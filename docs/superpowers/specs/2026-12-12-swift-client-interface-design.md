@@ -497,7 +497,9 @@ public final class Client: Sendable {
     /// `connection`, connects before returning; if that fails the client is closed.
     /// `onReport` receives background failures: once per report, in order, off
     /// the main actor, for the client's whole life. `stream` is compared exactly;
-    /// one that spells a UUID in uppercase is refused with `.invalidArgument`.
+    /// one that spells a UUID in uppercase is refused with `.invalidArgument`
+    /// (the core refuses it for every client; a longer hex token that merely
+    /// contains such a run is not a UUID).
     public static func open(
         at file: URL,
         schema: Schema,
@@ -531,8 +533,11 @@ public final class Client: Sendable {
     /// Wait until the bound Stream's Bootstrap has completed. Returns at once,
     /// offline too, when it already has. Waits while offline or while the
     /// connection retries; throws the refusal's code (`.storeBinding`,
-    /// `.streamForbidden`, an admission body's `code`, `.connectionRefused`)
-    /// when a server refusal stopped the connection, at once until `connect`.
+    /// `.streamForbidden`, `.protocolUnsupported`, an admission body's `code`,
+    /// `.connectionRefused`) when a server refusal - on any request, a Query or
+    /// Fetch included - stopped the connection, at once until `connect`, even
+    /// when the Bootstrap completed earlier: the status then shows `.failed`
+    /// with that code, the rows stay, and `connect` shows `.complete` again.
     public func bootstrap() async throws
 
     /// The bound Stream's connection and Bootstrap status.
@@ -914,8 +919,9 @@ public struct CredentialRefused: Error, Sendable {
 
 /// Something the client could not handle silently. Sync continues unless stated.
 public enum ClientReport: Sendable {
-    /// The server refused this client: the backend's `admit`, or a 403
-    /// (`store.binding`, `stream.forbidden`). The connection has stopped and
+    /// The server refused this client: the backend's `admit`, a 403
+    /// (`store.binding`, `stream.forbidden`) or a 426 `protocol.unsupported`
+    /// ("update required"), reported once. The connection has stopped and
     /// retries nothing; `bootstrap()` throws the refusal; connect again to try again.
     case admissionRefused(status: Int, body: JSONValue, message: String)
     /// A queued Mutation no longer replays over newer server state. It stays queued.
@@ -1540,7 +1546,7 @@ The Rust core asks its host to do all I/O as "effects" (survey §1). The Swift c
 
 | Area | What | With |
 | --- | --- | --- |
-| HTTP | `POST` to `/sync/handshake`, `/sync/mutations`, `/sync/pull`, `/sync/actions`, `/sync/fetch` (effect routes `handshake`, `push`, `pull`, `action`, `fetch`), with `Authorization: Bearer <token>`, `Content-Type: application/json` and the app's headers. 2xx answers the body as text. A response with header `axton-admission: refused` is an admission refusal carrying status and body; otherwise 401 is "authentication expired"; any other status is a failure with that status and the message `<route> failed: <status> <body>`, from which Rust reads a 403's code (`store.binding` and `stream.forbidden` are refusals, [downlink.rs](../../../crates/client/src/sync/downlink.rs), `refusal_body`). | One `URLSession` per connection with an ephemeral configuration: no cookies, no cache. Not a background session. |
+| HTTP | `POST` to `/sync/handshake`, `/sync/mutations`, `/sync/pull`, `/sync/actions`, `/sync/fetch` (effect routes `handshake`, `push`, `pull`, `action`, `fetch`), with `Authorization: Bearer <token>`, `Content-Type: application/json` and the app's headers. 2xx answers the body as text. A response with header `axton-admission: refused` is an admission refusal carrying status and body; otherwise 401 is "authentication expired"; any other status is a failure with that status and the `code` of its JSON body, if any. Rust classifies refusals by status and that code, never by the message ([refusal.rs](../../../crates/client/src/sync/refusal.rs): 403 `store.binding` and `stream.forbidden`, 426 `protocol.unsupported`). | One `URLSession` per connection with an ephemeral configuration: no cookies, no cache. Not a background session. |
 | WebSocket | Opens `/sync/live` with the same headers, reports that it opened, sends the subscribe message Rust supplies, delivers text frames to Rust in order. Sets `maximumMessageSize` to 8 MiB (the default is 1 MiB). Buffers at most 128 frames or 8 MiB and reports overflow. These are the Dart client's limits ([live.dart][live], `bufferedFrames`, `bufferedBytes`, `maxFrameLength`). Reports the end of the socket as in [§4.10](#410-bridge-mapping-and-runtime-rules), rule 7. | `URLSessionWebSocketTask` |
 | Timers | Answers each `timer {millis}` effect when it fires. All of Rust's deadlines, backoff and prerequisite retries wait on this. | `Task.sleep` on `ContinuousClock`, which keeps counting while the app is suspended, so an overdue timer fires as soon as the app runs again. |
 | Credentials | Calls `token` for each request and socket. Calls `refreshCredentials` for a `refreshAuth` effect and reports success, `CredentialRefused` (with its status) or a transient failure. Rust decides when to refresh and what to retry. Two host-side guards: a `refreshAuth` asked only because of a 401 for a credential read before the last successful refresh succeeds without calling the app (one refresh per expiry), and a refresh that starts within 60 s of the previous one's end waits first, 500 ms doubling to 30 s, because Rust asks again at once after every refused resend. | |
@@ -1556,7 +1562,7 @@ The Rust core asks its host to do all I/O as "effects" (survey §1). The Swift c
 | What | How |
 | --- | --- |
 | The database file location | `at:` of `open`. One file per signed-in user is the simple arrangement: a Store is bound to one Stream. |
-| The Stream name | `stream:` of `open`, for example `"User:<id>"`. Compared exactly by the server and the app's `authorizeStream`; write a UUID in it in lowercase (`id.uuidString.lowercased()`), since `uuidString` is uppercase. `open` refuses a Stream with uppercase UUID text. |
+| The Stream name | `stream:` of `open`, for example `"User:<id>"`. Compared exactly by the server and the app's `authorizeStream`; write a UUID in it in lowercase (`id.uuidString.lowercased()`), since `uuidString` is uppercase. `open` refuses a Stream that spells a UUID in uppercase; the core refuses it for the TypeScript and Dart clients too. |
 | The backend URL, the token and how to renew it | `ConnectionConfiguration`. The app stores credentials (Keychain); the client stores none. |
 | Extra headers | `headers`, for example platform and build for the backend's `admit`. |
 | Uploads and other prerequisite work | `prerequisites:` of `open`. A handler must tolerate running again after a crash. |

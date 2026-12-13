@@ -25,35 +25,6 @@ enum Flight {
 /// request was sent this long after the acknowledgement: the pull and push a
 /// reconnect sends at once must keep backing off however slowly they fail.
 const HEALTHY_SOCKET_MS: u64 = 5_000;
-/// The code of a refusal whose body names none.
-pub const CONNECTION_REFUSED: &str = "connection.refused";
-/// The server's 403 codes that no retry with this Store and this credential
-/// can change: the Store is bound to another principal or Stream, or the
-/// Stream is not this principal's. Any other 403 (an application's own
-/// refusal, such as an owner check in a handler) is retried.
-const TERMINAL_403: [&str; 2] = ["store.binding", "stream.forbidden"];
-/// The body of a refusal that stops the connection, or `None` for a failure
-/// that is retried. A refusal is an admission refusal (`axton-admission:
-/// refused`, its body as `refusal`), or a 403 on any lane whose body's `code`
-/// is one of [`TERMINAL_403`]. A 403's body is the text after the status in
-/// the host's message, `<route> failed: <status> <body>`, which every host
-/// writes. A credential refresh's failure is never a refusal.
-fn refusal_body(error: &crate::runtime::EffectError, flight: &Flight) -> Option<serde_json::Value> {
-    let parse = |text: &str| {
-        serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.into()))
-    };
-    let status = error.status?;
-    if let Some(body) = &error.refusal {
-        return Some(parse(body));
-    }
-    if status != 403 || matches!(flight, Flight::Refresh) {
-        return None;
-    }
-    let (_, text) = error.message.split_once("failed: 403 ")?;
-    let body = parse(text);
-    let code = body.get("code").and_then(serde_json::Value::as_str)?;
-    TERMINAL_403.contains(&code).then_some(body)
-}
 pub struct Control {
     context: wire::RequestContext,
     status: StoreStatus,
@@ -257,16 +228,30 @@ impl Control {
         if !matches!(flight, Flight::Socket) {
             self.flights.remove(id);
         }
+        // A request answered `{"status", "body"}` with a non-2xx status failed,
+        // as a direct call's does: a refusal answered that way is one too.
+        let outcome = match (&flight, &outcome.value) {
+            (
+                Flight::Handshake(_) | Flight::Delta(_) | Flight::Push(_),
+                Some(serde_json::Value::Object(_)),
+            ) if outcome.ok => match crate::runtime::http_body(outcome) {
+                Ok(body) => EffectOutcome::success(serde_json::Value::String(body)),
+                Err(error) => EffectOutcome {
+                    ok: false,
+                    value: None,
+                    error: Some(error),
+                },
+            },
+            _ => outcome,
+        };
         if !outcome.ok {
+            // A credential refresh's failure is the application's, never a
+            // refusal of the connection.
             if let Some(error) = &outcome.error
-                && let Some(body) = refusal_body(error, &flight)
+                && !matches!(flight, Flight::Refresh)
+                && let Some(super::refusal::Refusal { code, status, body }) =
+                    super::refusal::classify(error)
             {
-                let status = error.status.unwrap_or_default();
-                let code = body
-                    .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(CONNECTION_REFUSED)
-                    .to_string();
                 let diagnostic = Diagnostic::Refused {
                     message: error.message.clone(),
                     status,

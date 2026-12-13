@@ -527,6 +527,7 @@ impl EffectOutcome {
                 message: message.into(),
                 status,
                 refusal: None,
+                code: None,
                 retry: false,
             }),
         }
@@ -540,6 +541,10 @@ impl EffectOutcome {
 // marked as an admission refusal (`axton-admission: refused`,
 // [Protocol / Common](../../../../docs/engineering/architecture/protocol/common.md));
 // with a `status`, it ends the connection instead of failing one request.
+// `code` is the `code` field of a non-2xx answer's JSON body, when it has
+// one: with `status` it tells the refusals that also end the connection (403
+// `store.binding` or `stream.forbidden`, 426 `protocol.unsupported`) from the
+// failures the runtime retries. The runtime never parses `message`.
 // `retry` is a prerequisite handler's declaration that the failure is
 // transient: the task stays pending and runs again after the runtime's
 // backoff ([#185](https://github.com/zanminwang/axton/issues/185)). Other
@@ -552,6 +557,8 @@ pub struct EffectError {
     pub status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry: bool,
 }

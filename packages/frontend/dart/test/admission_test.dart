@@ -299,11 +299,10 @@ void main() {
         expect(envelope['storeId'], matches(RegExp(r'^[0-9a-f-]{36}$')));
       }
       expect(errors, hasLength(1));
-      expect(
-        server.seen.map((s) => s.$2).toSet(),
-        {'7', '8'},
-        reason: 'every request after the refusal carried current headers',
-      );
+      expect(server.seen.map((s) => s.$2).toSet(), {
+        '7',
+        '8',
+      }, reason: 'every request after the refusal carried current headers');
     } finally {
       await client.close();
       await dir.delete(recursive: true);

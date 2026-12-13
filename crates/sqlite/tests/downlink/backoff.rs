@@ -180,6 +180,7 @@ impl Server {
                 status: Some(503),
                 refusal: None,
                 retry: false,
+                code: None,
             }),
         };
         self.control.receive(id, outcome, self.clock).unwrap();

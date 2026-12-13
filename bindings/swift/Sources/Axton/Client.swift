@@ -47,8 +47,9 @@ public final class Client: Sendable {
   /// `stream` is compared exactly, by the server and by the application's
   /// own authorization, so a UUID in it must be in the lowercase form every
   /// other runtime writes: `"User:\(id.uuidString.lowercased())"`, not
-  /// `"User:\(id)"`. A Stream with uppercase UUID text is refused with
-  /// `.invalidArgument` before anything is opened.
+  /// `"User:\(id)"`. A Stream that spells a UUID in uppercase is refused
+  /// with `.invalidArgument` before anything is opened (a longer token that
+  /// merely contains such a run is not a UUID).
   /// `onReport` receives background failures: once per report, in order, off
   /// the main actor, for the client's whole life.
   public static func open(
@@ -185,11 +186,15 @@ public final class Client: Sendable {
   /// Throws `AxtonError`: `.bootstrapSuperseded` when a later run replaced
   /// the one this call waited for, `.subscriptionClosed` when `resetStore`
   /// closed the registration, `.clientClosed`, or the stored failure's own
-  /// code. When the server refuses the connection (`.admissionRefused` is
-  /// reported and the connection stops) it throws the refusal's code:
-  /// `.storeBinding` (the Store belongs to another user or Stream),
-  /// `.streamForbidden`, an admission body's `code`, or `.connectionRefused`;
-  /// until `connect` is called again, every call throws it at once.
+  /// code. When the server refuses the connection - on any request, a Query
+  /// or Fetch included (`.admissionRefused` is reported once and the
+  /// connection stops) - it throws the refusal's code: `.storeBinding` (the
+  /// Store belongs to another user or Stream), `.streamForbidden`,
+  /// `.protocolUnsupported` (the app must be updated), an admission body's
+  /// `code`, or `.connectionRefused`. Until `connect` is called again every
+  /// call throws it at once, even when the Store's Bootstrap completed
+  /// earlier: its rows stay but no longer follow the server, and
+  /// `watchStatus()` shows `.failed` with the same code until `connect`.
   /// Cancelling the caller stops the wait; the load continues.
   public func bootstrap() async throws {
     try admit()
@@ -459,11 +464,15 @@ extension Client: MutationSubmitting {
 
 /// Something the client could not handle silently. Sync continues unless stated.
 public enum ClientReport: Sendable {
-  /// The server refused this client: the backend's `admit` (any status), or
-  /// a 403 - `store.binding` when the Store belongs to another user or
-  /// Stream, `stream.forbidden` when the Stream is not the user's. The
-  /// connection has stopped and retries nothing, and `bootstrap()` throws the
-  /// refusal; connect again to try again. Queued Mutations stay queued.
+  /// The server refused this client, on whichever request it came back
+  /// first: the backend's `admit` (any status), a 403 `store.binding` (the
+  /// Store belongs to another user or Stream) or `stream.forbidden` (the
+  /// Stream is not the user's), or a 426 `protocol.unsupported` (the server
+  /// does not speak this client's protocol: show "update required"). `body`
+  /// is the admission refusal's, else `{"code": ...}`. Reported once per
+  /// connection; the connection has stopped and retries nothing, and
+  /// `bootstrap()` throws the refusal; connect again to try again. Queued
+  /// Mutations stay queued and are sent after that `connect`.
   case admissionRefused(status: Int, body: JSONValue, message: String)
   /// A queued Mutation no longer replays over newer server state. It stays queued.
   case diverged(DivergedRecord)
@@ -490,12 +499,39 @@ public struct DivergedRecord: Sendable, Hashable {
 /// so), but `UUID.uuidString` and `"\(uuid)"` are uppercase, and the server
 /// would answer such a Stream 403. Rewriting the name would bind the Store to
 /// a Stream the caller did not name, so it is refused instead.
+///
+/// A UUID is five runs of hex digits, 8-4-4-4-12, joined by single hyphens,
+/// that no other letter or digit touches; inside a longer token it is not
+/// one. The core applies the same rule when any client opens a Store
+/// (`check_stream_case`, `crates/client/src/store_file.rs`); this check only
+/// answers first, with `.invalidArgument`, before a file is created.
 func checkStream(_ stream: String) throws {
-  let uuid = #/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/#
-  for match in stream.matches(of: uuid) where match.output.contains(where: \.isUppercase) {
+  let bytes = Array(stream.utf8)
+  func hex(_ b: UInt8) -> Bool { (48...57).contains(b) || (65...70).contains(b) || (97...102).contains(b) }
+  func alphanumeric(_ b: UInt8) -> Bool { (48...57).contains(b) || (65...90).contains(b) || (97...122).contains(b) }
+  var runs: [(start: Int, end: Int)] = []
+  var i = 0
+  while i < bytes.count {
+    guard hex(bytes[i]) else { i += 1; continue }
+    let start = i
+    while i < bytes.count, hex(bytes[i]) { i += 1 }
+    runs.append((start, i))
+  }
+  guard runs.count >= 5 else { return }
+  for first in 0...(runs.count - 5) {
+    let window = runs[first..<first + 5]
+    let lengths = window.map { $0.end - $0.start }
+    let joined = zip(window.dropLast(), window.dropFirst()).allSatisfy {
+      $1.start == $0.end + 1 && bytes[$0.end] == UInt8(ascii: "-")
+    }
+    let (from, to) = (window.first!.start, window.last!.end)
+    let touched = (from > 0 && alphanumeric(bytes[from - 1])) || (to < bytes.count && alphanumeric(bytes[to]))
+    let uuid = bytes[from..<to]
+    guard lengths == [8, 4, 4, 4, 12], joined, !touched, uuid.contains(where: { (65...90).contains($0) })
+    else { continue }
     throw AxtonError(
       .invalidArgument,
-      message: "Stream \"\(stream)\" spells a UUID in uppercase (\(match.output)); "
+      message: "Stream \"\(stream)\" spells a UUID in uppercase (\(String(decoding: uuid, as: UTF8.self))); "
         + "Streams are compared exactly and UUIDs are lowercase: use uuid.uuidString.lowercased()")
   }
 }

@@ -33,12 +33,13 @@
 //! A removal or a rebuild fails the identity's waiters `subscription.closed`,
 //! the runtime's close fails them `client_closed`; waiting for connectivity is
 //! not failure and has no timeout. A refusal that stops the connection
-//! (`sync::downlink`: an admission refusal, or a 403 `store.binding` or
-//! `stream.forbidden`) is not connectivity:
-//! until the next `connect` every waiter fails with its `{code, message}`
-//! (`store.binding`, `stream.forbidden`, the admission body's `code`, else
-//! `connection.refused`), and the status of a run that is not complete
-//! shows `failed` with it. The durable run is untouched.
+//! (`sync::refusal`, on the lanes or a direct call) is not connectivity:
+//! until the next `connect` every waiter and every new call fails with its
+//! `{code, message}` (`sync::refusal`: `store.binding`, `stream.forbidden`,
+//! `protocol.unsupported`, the admission body's `code`, else
+//! `connection.refused`), and the status shows `failed` with it - for a
+//! complete run too, whose rows no longer follow the server. The durable run
+//! is untouched: the next `connect` shows it again.
 //!
 //! **Watches.** `watch {model, spec}` runs the query on the committed reader,
 //! answers its observer id and publishes the rows. Committed Model keys refresh
@@ -206,14 +207,13 @@ impl Registration {
     }
     /// The public phase of the stored run and its failure, without the
     /// stored record summaries. While a refusal stops the connection, a run
-    /// that is not complete shows as failed with it.
+    /// shows as failed with it, a complete one too: its rows stay, but no
+    /// longer follow the server. The next `connect` shows the stored phase.
     fn bootstrap(&self, refused: Option<&(String, String)>) -> Value {
         let Some(run) = &self.run else {
             return json!({"phase": "not-requested", "error": null});
         };
-        if let Some((code, message)) = refused
-            && run.state != BootstrapPhase::Complete
-        {
+        if let Some((code, message)) = refused {
             return json!({"phase": "failed", "error": {"code": code, "message": message}});
         }
         let phase = match run.state {
@@ -310,6 +310,17 @@ impl<S: ClientStore + 'static> ClientRuntime<S> {
             .registrations
             .entry(id)
             .or_insert_with(|| Registration::new(stream.clone()));
+        // A refusal stopped the connection: the call fails with it at once,
+        // whatever the stored run, and the load runs after the next `connect`.
+        if let Some((code, message)) = self.observers.refused.clone() {
+            self.observe_run(state);
+            self.fail(
+                request_id.to_string(),
+                message.clone(),
+                json!({"code": code, "message": message}),
+            );
+            return None;
+        }
         if state.state == BootstrapPhase::Complete {
             self.observe_run(state);
             return Some(Ok(Value::Null));
@@ -327,15 +338,11 @@ impl<S: ClientStore + 'static> ClientRuntime<S> {
             Ok(stored) => self.observe_run(stored),
             Err(e) => self.error(e.to_string()),
         }
-        // The load is registered and runs after the next `connect`; this
-        // call does not wait for a connection a refusal stopped.
-        if self.observers.refused.is_some() {
-            self.refuse_bootstraps_now();
-        }
         None
     }
 
-    /// A refusal stopped the connection (`StoreCommand::Refused`): every
+    /// A refusal stopped the connection (`StoreCommand::Refused` from the
+    /// lanes, or a direct call's refusal): every
     /// parked Bootstrap fails with `{code, message}`, and so does every
     /// later one until `connect`. A refusal that arrives after a new
     /// `connect` belongs to the old connection and is ignored.
@@ -343,7 +350,9 @@ impl<S: ClientStore + 'static> ClientRuntime<S> {
         if self.connection.is_some() {
             return;
         }
-        self.observers.refused = Some((code, message));
+        // The first refusal is the one reported; a later one of the same
+        // stopped connection keeps it.
+        self.observers.refused.get_or_insert((code, message));
         self.refuse_bootstraps_now();
         self.publish_statuses();
     }

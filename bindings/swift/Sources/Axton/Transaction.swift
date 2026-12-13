@@ -46,8 +46,15 @@ final class TransactionRun: Sendable {
   }
 
   private let state = Mutex(State())
+  private let callbackTransaction = Mutex<String?>(nil)
+
+  /// The runtime's id of this transaction, once its `callback` was posted.
+  var transactionId: String? { callbackTransaction.withLock { $0 } }
 
   func post(_ event: Event) {
+    if case .callback(_, let transactionId) = event {
+      callbackTransaction.withLock { $0 = transactionId }
+    }
     let waiter = state.withLock { state -> CheckedContinuation<Event, Never>? in
       guard let waiter = state.waiter.take() else {
         state.events.append(event)
@@ -235,9 +242,15 @@ public final class Transaction: Sendable {
   }
 
   /// A savepoint's `release` or `rollbackSavepoint`, sent in `scope` without
-  /// the refusal checks and even from a cancelled task.
+  /// the refusal checks and even from a cancelled task. Refused once the
+  /// handle closed: checked and counted under one lock, so either `finish()`
+  /// waits for it or it is never sent. The bridge also refuses any command
+  /// after the transaction's result, so nothing reaches Rust after it.
   private func queue(_ command: Record, scope: String?) async throws -> Answer {
-    state.withLock { $0.pending += 1 }
+    try state.withLock { state throws(AxtonError) in
+      guard state.open else { throw Self.closed }
+      state.pending += 1
+    }
     return try await bridge.transactionCommand(
       id, scope: scope, command, cancellable: false, checksCancellation: false,
       onSettle: { [weak self] in self?.settled($0) })
@@ -336,7 +349,12 @@ public final class Transaction: Sendable {
         return true
       }
       if rollBack {
-        _ = try await queue(["kind": .string("rollbackSavepoint"), "scope": .string(scope)], scope: scope)
+        // A handle that closed meanwhile rolls back with the transaction.
+        do {
+          _ = try await queue(["kind": .string("rollbackSavepoint"), "scope": .string(scope)], scope: scope)
+        } catch let closed as AxtonError where closed.code == .transactionClosed {
+          throw error
+        }
         state.withLock { state in
           if state.failures.count > mark { state.failures.removeSubrange(mark...) }
         }

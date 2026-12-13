@@ -137,3 +137,56 @@ where E.RawValue == String {
   }
   return value
 }
+
+/// The bound Stream's status, as Rust publishes it.
+public struct StreamStatus: Sendable, Hashable {
+  public enum Connection: Sendable, Hashable {
+    case offline, connecting, catchingUp, live, stopped
+  }
+  public enum Bootstrap: Sendable, Hashable {
+    case notRequested, waitingForInitialization, loading, catchingUp, complete
+    case failed(code: String, message: String)
+  }
+
+  /// Whether a durable starting boundary exists. Says nothing about the connection.
+  public let initialized: Bool
+  /// `.live` means delivery is normal, not that all history is loaded.
+  public let connection: Connection
+  public let bootstrap: Bootstrap
+
+  /// A subscription snapshot: `{kind: "subscription", stream, subscriptionId,
+  /// status: {active, initialization, connection, bootstrap: {phase, error}}}`
+  /// (`crates/client/src/runtime/observers.rs`, `Registration::status`).
+  init(snapshot: Record) throws {
+    let status: Record = try snapshot.value("status")
+    let initialization: String = try status.value("initialization")
+    switch initialization {
+    case "ready": initialized = true
+    case "pending": initialized = false
+    default: throw AxtonError(.invalidRecord, message: "initialization: unknown value \"\(initialization)\"")
+    }
+    let connection: String = try status.value("connection")
+    switch connection {
+    case "offline": self.connection = .offline
+    case "connecting": self.connection = .connecting
+    case "catching-up": self.connection = .catchingUp
+    case "live": self.connection = .live
+    case "stopped": self.connection = .stopped
+    default: throw AxtonError(.invalidRecord, message: "connection: unknown value \"\(connection)\"")
+    }
+    let bootstrap: Record = try status.value("bootstrap")
+    let phase: String = try bootstrap.value("phase")
+    switch phase {
+    case "not-requested": self.bootstrap = .notRequested
+    case "waiting-for-initialization": self.bootstrap = .waitingForInitialization
+    case "loading": self.bootstrap = .loading
+    case "catching-up": self.bootstrap = .catchingUp
+    case "complete": self.bootstrap = .complete
+    case "failed":
+      let error: Record? = try bootstrap.value("error")
+      self.bootstrap = .failed(
+        code: try error?.value("code") ?? "bootstrap.failed", message: try error?.value("message") ?? "")
+    default: throw AxtonError(.invalidRecord, message: "bootstrap: unknown phase \"\(phase)\"")
+    }
+  }
+}

@@ -411,6 +411,28 @@ extension Client {
     await client.close()
   }
 
+  /// Cancelling a registered watch tells the runtime to drop the observer:
+  /// one `unwatch` with its id. Without it Rust would keep publishing to an
+  /// observer nobody reads.
+  @Test func cancellingAWatchUnwatchesItsObserver() async throws {
+    let carrier = ScriptedCarrier()
+    let client = try await Self.open(carrier)
+    let (task, seen) = Collector.consume(client.outbound.watchPendingCount())
+    try await eventually(5, "the watch task") { carrier.submissions(ofType: "task").count == 1 }
+    carrier.publish(
+      #"[{"type":"taskCompleted","requestId":"2","ok":true,"value":{"observerId":"6"}},"#
+        + #"{"type":"observerChanged","observerId":"6","snapshot":{"kind":"pending","count":3}}]"#)
+    try await eventually(5, "the first value") { seen.values.count == 1 }
+    #expect(carrier.submissions(ofType: "task").count == 1)
+    task.cancel()
+    await task.value
+    try await eventually(5, "unwatched") { carrier.submissions(ofType: "task").count == 2 }
+    #expect(
+      carrier.submissions(ofType: "task")[1]["command"]
+        == .object(["kind": .string("unwatch"), "observerId": .string("6")]))
+    await client.close()
+  }
+
   /// A registration the runtime refuses ends iteration with its error.
   @Test func aRefusedRegistrationThrows() async throws {
     let carrier = ScriptedCarrier()

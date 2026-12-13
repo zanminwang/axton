@@ -280,31 +280,6 @@ import Testing
     return digest.map { String(format: "%02x", $0) }.joined()
   }
 
-  /// Until the live-sync unit the `socket` effect stays unanswered. Failing
-  /// it made the core handshake again, and each successful handshake reset
-  /// the backoff: one handshake every 500 ms while connected.
-  @Test func aConnectedIdleClientHandshakesOnceAndHoldsTheSocket() async throws {
-    let server = try StubServer { Self.emptyBackground($0) }
-    let port = try await server.start()
-    defer { server.stop() }
-    let directory = try TemporaryDirectory()
-    defer { directory.remove() }
-    let failures = Mutex(0)
-    let client = try await Client.open(
-      at: directory.file(), schema: entrySchema, stream: "User:a",
-      connection: Self.configuration(port),
-      onReport: { report in
-        if case .failure = report { failures.withLock { $0 += 1 } }
-      })
-    try await Task.sleep(for: .seconds(10))
-    let paths = server.requests.map(\.path)
-    #expect(paths.filter { $0 == "/base/sync/handshake" }.count == 1, "\(paths)")
-    #expect(failures.withLock { $0 } == 0)
-    #expect(await client.bridge.heldEffects == 1)
-    await client.close()
-    #expect(await client.bridge.heldEffects == 0)
-  }
-
   /// Reads still waiting on the backend: cancelling their callers ends each
   /// wait with `CancellationError` long before any deadline, and the client
   /// keeps working. Without cancellation the reads would stall for 60 s.

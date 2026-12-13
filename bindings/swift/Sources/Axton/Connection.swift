@@ -16,6 +16,8 @@ public struct ConnectionConfiguration: Sendable {
   public var refreshCredentials: (@Sendable () async throws -> Void)?
   /// The limit for one Query, Fetch or other direct request.
   public var directTimeout: Duration
+  /// Test seam: how a refresh waits out its delay (`Credentials`).
+  var refreshDelay: Credentials.Sleep = { try await Task.sleep(for: $0) }
 
   public init(
     url: URL,
@@ -142,6 +144,20 @@ final class HTTPSession: Sendable {
     session = URLSession(configuration: configuration)
   }
 
+  /// Create and start a WebSocket task for `request`, after `configure` set
+  /// it up; `nil` once the session is invalidated.
+  func webSocket(
+    with request: URLRequest, configure: (URLSessionWebSocketTask) -> Void
+  ) -> URLSessionWebSocketTask? {
+    invalidated.withLock { invalidated -> URLSessionWebSocketTask? in
+      guard !invalidated else { return nil }
+      let task = session.webSocketTask(with: request)
+      configure(task)
+      task.resume()
+      return task
+    }
+  }
+
   /// End the session: requests in flight are cancelled, later ones refused.
   /// Idempotent.
   func invalidate() {
@@ -192,17 +208,126 @@ final class HTTPSession: Sendable {
   }
 }
 
-/// The `http` effect: `POST <base path>/sync/<route>` on one ephemeral
-/// `URLSession` per connection (design §4.10, rule 6; §6).
+/// One connection's credential: `token` for every request and socket, and
+/// `refreshCredentials` for the `refreshAuth` effect.
+///
+/// The core asks for a refresh when a request answers 401; the binding's
+/// refresh broker (`bindings/common/src/actor.rs`) merges what the lanes ask
+/// while one runs into a single effect. Two things remain for the host:
+///
+/// - **Once per expiry.** A request that read the credential before a
+///   refresh completed can answer 401 after it, and the core then asks again.
+///   Each 401 records the epoch (count of successful refreshes) its
+///   credential was read in; a `refreshAuth` while every 401 since the last
+///   refresh predates it succeeds at once without calling the application,
+///   and the core resends with the current credential.
+/// - **No tight loop.** The core resends as soon as a refresh succeeds and
+///   asks again on the next 401, with no delay: a backend that keeps refusing
+///   a refreshed credential would refresh in a loop. So a refresh that
+///   starts within `quietPeriod` of the previous one's end waits first,
+///   500 ms doubling to 30 s; after a quiet period the next one runs at once.
+final class Credentials: Sendable {
+  typealias Sleep = @Sendable (Duration) async throws -> Void
+
+  static let firstDelay: Duration = .milliseconds(500)
+  static let maximumDelay: Duration = .seconds(30)
+  /// Longer than `maximumDelay`, so refreshes in a loop never look quiet.
+  static let quietPeriod: Duration = .seconds(60)
+
+  private let token: @Sendable () async throws -> String
+  private let refresher: (@Sendable () async throws -> Void)?
+  private let sleep: Sleep
+  private let state = Mutex(State())
+
+  private struct State {
+    /// Successful refreshes so far.
+    var epoch: UInt64 = 0
+    /// The newest epoch whose credential was refused with a 401.
+    var refused: UInt64?
+    /// When the last refresh ended, and how many ran in a row without a
+    /// quiet period between them.
+    var lastEnd: ContinuousClock.Instant?
+    var inARow = 0
+  }
+
+  init(
+    token: @escaping @Sendable () async throws -> String,
+    refresh: (@Sendable () async throws -> Void)?, sleep: @escaping Sleep
+  ) {
+    self.token = token
+    refresher = refresh
+    self.sleep = sleep
+  }
+
+  var refreshes: Bool { refresher != nil }
+
+  /// The application's credential, and the epoch it was read in.
+  func current() async throws -> (credential: String, epoch: UInt64) {
+    let epoch = state.withLock { $0.epoch }
+    return (try await token(), epoch)
+  }
+
+  /// The credential read in `epoch` was refused with a 401.
+  func refused(_ epoch: UInt64) {
+    state.withLock { state in state.refused = max(state.refused ?? epoch, epoch) }
+  }
+
+  /// The delay before the refresh that is `inARow` in a row.
+  static func delay(inARow: Int) -> Duration {
+    guard inARow > 0 else { return .zero }
+    return min(maximumDelay, firstDelay * (1 << min(inARow - 1, 16)))
+  }
+
+  /// One `refreshAuth` effect. `CredentialRefused` fails with its status, any
+  /// other error without one (transient). Cancelling the task cancels the
+  /// delay and the application's refresh.
+  func refresh() async -> EffectOutcome {
+    guard let refresher else { return .failure("unsupported effect") }
+    let delay = state.withLock { state -> Duration? in
+      // Every refusal came before the last refresh: already renewed.
+      if let refused = state.refused, refused < state.epoch { return nil }
+      let now = ContinuousClock.now
+      if let lastEnd = state.lastEnd, now - lastEnd < Self.quietPeriod {
+        state.inARow += 1
+      } else {
+        state.inARow = 0
+      }
+      return Self.delay(inARow: state.inARow)
+    }
+    guard let delay else { return .success() }
+    let outcome: EffectOutcome
+    do {
+      if delay > .zero { try await sleep(delay) }
+      try Task.checkCancellation()
+      try await refresher()
+      outcome = .success()
+    } catch let refused as CredentialRefused {
+      outcome = .failure("credential refused (\(refused.status))", status: refused.status)
+    } catch {
+      outcome = .failure("refreshCredentials failed: \(error)")
+    }
+    state.withLock { state in
+      if outcome.ok { state.epoch += 1 }
+      state.lastEnd = .now
+    }
+    return outcome
+  }
+}
+
+/// The `http` and `socket` effects: `POST <base path>/sync/<route>` and
+/// `GET <base path>/sync/live` on one ephemeral `URLSession` per connection
+/// (design §4.10, rules 6 and 7; §6).
 struct HTTPTransport: Sendable {
   let base: URL
-  let token: @Sendable () async throws -> String
+  let credentials: Credentials
   let headers: [String: String]
   let session: HTTPSession
 
   init(_ configuration: ConnectionConfiguration) {
     base = configuration.url
-    token = configuration.token
+    credentials = Credentials(
+      token: configuration.token, refresh: configuration.refreshCredentials,
+      sleep: configuration.refreshDelay)
     headers = configuration.headers
     let sessionConfiguration = URLSessionConfiguration.ephemeral
     sessionConfiguration.httpCookieAcceptPolicy = .never
@@ -239,6 +364,14 @@ struct HTTPTransport: Sendable {
     }
   }
 
+  /// A request for `url` with the application's headers and `credential`.
+  func request(_ url: URL, credential: String) -> URLRequest {
+    var request = URLRequest(url: url)
+    for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+    request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+    return request
+  }
+
   /// One request. 2xx answers the body as text. An answer marked
   /// `axton-admission: refused` fails with its status and body as the
   /// refusal, a 401 as "authentication expired", any other status with that
@@ -249,11 +382,9 @@ struct HTTPTransport: Sendable {
       return .failure("unknown route \(route)")
     }
     do {
-      let credential = try await token()
-      var request = URLRequest(url: url)
+      let (credential, epoch) = try await credentials.current()
+      var request = request(url, credential: credential)
       request.httpMethod = "POST"
-      for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-      request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
       request.httpBody = Data(body.utf8)
       let (data, response) = try await session.data(for: request)
@@ -266,7 +397,10 @@ struct HTTPTransport: Sendable {
       if http.value(forHTTPHeaderField: "axton-admission") == "refused" {
         return .failure("\(route) failed: \(status) \(text)", status: status, refusal: text)
       }
-      if status == 401 { return .failure("authentication expired", status: 401) }
+      if status == 401 {
+        credentials.refused(epoch)
+        return .failure("authentication expired", status: 401)
+      }
       return .failure("\(route) failed: \(status) \(text)", status: status)
     } catch {
       return .failure(String(describing: error))

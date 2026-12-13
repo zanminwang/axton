@@ -555,6 +555,81 @@ final class Gate: Sendable {
     await client.close()
   }
 
+  /// A savepoint still running in an unawaited task when the body returns:
+  /// the transaction's result goes first, and its `release` never reaches
+  /// the runtime after it.
+  @Test func aSavepointEndingAfterTheResultSendsNothingMore() async throws {
+    let carrier = ScriptedCarrier()
+    let client = try await ScriptedWatchTests.open(carrier)
+    let gate = AsyncStream<Void>.makeStream()
+    let savepoint = Mutex<Task<Void, any Error>?>(nil)
+    let inBody = Atomic(false)
+    let transaction = Task {
+      try await client.transaction { tx in
+        savepoint.withLock { holder in
+          holder = Task {
+            try await tx.savepoint {
+              inBody.store(true, ordering: .relaxed)
+              for await _ in gate.stream { break }
+            }
+          }
+        }
+        // Return while the savepoint's body runs.
+        try await eventually(5, "the savepoint's body") { inBody.load(ordering: .relaxed) }
+      }
+    }
+    try await eventually(5, "the transaction task") { carrier.submissions(ofType: "task").count == 1 }
+    carrier.publish(
+      #"[{"type":"effect","effectId":"5","operation":{"kind":"callback","transactionId":"tx1","requestId":"2"}}]"#)
+    try await eventually(5, "savepoint") { carrier.submissions(ofType: "transactionCommand").count == 1 }
+    carrier.publish(#"[{"type":"taskCompleted","requestId":"3","ok":true,"value":{"scope":"sp1"}}]"#)
+    try await eventually(5, "the result") { carrier.submissions(ofType: "callbackResult").count == 1 }
+    // The savepoint's body ends now, after the result.
+    gate.continuation.finish()
+    // Not awaited: a release that went out would wait for an answer that
+    // never comes.
+    let ended = Mutex<Result<Void, any Error>?>(nil)
+    Task { let result = await savepoint.withLock { $0 }!.result; ended.withLock { $0 = result } }
+    try await eventually(5, "the savepoint ended") { ended.withLock { $0 } != nil }
+    #expect(throws: AxtonError.self) { try ended.withLock { $0 }!.get() }
+    carrier.publish(
+      #"[{"type":"taskCompleted","requestId":"2","ok":false,"value":null,"error":"rolled back"}]"#)
+    _ = await transaction.result
+    try await eventually(5, "every route answered") { await client.bridge.pendingRoutes == 0 }
+    let types = carrier.submitted.compactMap { $0["type"]?.stringValue }
+    #expect(types.last(where: { $0 != "close" }) == "callbackResult", "\(types)")
+    #expect(carrier.submissions(ofType: "transactionCommand").count == 1)
+    await client.close()
+  }
+
+  /// The bridge refuses a command for a transaction whose result it sent,
+  /// whoever asks: nothing reaches the runtime after the result.
+  @Test func theBridgeSendsNothingForATransactionAfterItsResult() async throws {
+    let carrier = ScriptedCarrier()
+    let client = try await ScriptedWatchTests.open(carrier)
+    let transaction = Task { try await client.transaction { _ in } }
+    try await eventually(5, "the transaction task") { carrier.submissions(ofType: "task").count == 1 }
+    carrier.publish(
+      #"[{"type":"effect","effectId":"5","operation":{"kind":"callback","transactionId":"tx1","requestId":"2"}}]"#)
+    try await eventually(5, "the result") { carrier.submissions(ofType: "callbackResult").count == 1 }
+    let settled = Mutex<Result<JSONValue, any Error>?>(nil)
+    // Not awaited: a command that went out would wait for an answer that
+    // never comes.
+    let late = Task {
+      try await client.bridge.transactionCommand(
+        "tx1", scope: "sp1", ["kind": .string("release"), "scope": .string("sp1")], cancellable: false,
+        onSettle: { result in settled.withLock { $0 = result } })
+    }
+    try await eventually(5, "onSettle called") { settled.withLock { $0 } != nil }
+    await expectAxtonError(.transactionClosed) { try await late.value }
+    #expect(carrier.submissions(ofType: "transactionCommand").isEmpty)
+    carrier.publish(#"[{"type":"taskCompleted","requestId":"2","ok":true,"value":null}]"#)
+    try await within(5, "the transaction") { try await transaction.value }
+    // Once the transaction settled, its id is forgotten.
+    try await eventually(5, "the fence lifted") { await client.bridge.answeredTransactionCount == 0 }
+    await client.close()
+  }
+
   /// Close before the callback is claimed: the body never starts.
   @Test func closeBeforeTheCallbackStartsNeverRunsTheBody() async throws {
     let carrier = ScriptedCarrier()

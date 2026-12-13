@@ -13,6 +13,13 @@
 //! - any other failure is retried: no refusal is reported, and once the
 //!   server answers, every waiter completes within [`BOUND`].
 //!
+//! Also pinned: two refusals arriving in one connection are reported once
+//! ([`two_refusals_in_one_connection_are_reported_once`]); a refusal after a
+//! `connect` recovery is reported again and fails its waiters again; a
+//! refusal on a direct call stops every lane (no further request is sent);
+//! an answer given as `{status, body}` is classified as the failure shape is
+//! (the `shaped` rows).
+//!
 //! The fake server answers every effect itself: backoff timers at once, the
 //! socket never (pulls carry the data), and the direct-call deadline never.
 use axton_binding::actor;
@@ -80,6 +87,9 @@ struct Row {
     /// How the application fails the credential refresh the failure asks
     /// for, once; `None` lets it succeed.
     refresh_error: Option<Value>,
+    /// `error` is the `{status, body}` value of a successful effect, not a
+    /// failed effect.
+    shaped: bool,
 }
 fn row(name: impl Into<String>, error: Value, terminal: Option<&'static str>) -> Row {
     Row {
@@ -87,6 +97,18 @@ fn row(name: impl Into<String>, error: Value, terminal: Option<&'static str>) ->
         error,
         terminal,
         refresh_error: None,
+        shaped: false,
+    }
+}
+/// The same failure, answered as `{status, body}` (`body` the JSON text).
+fn shaped(name: &str, status: u16, body: &str, terminal: Option<&'static str>) -> Row {
+    Row {
+        shaped: true,
+        ..row(
+            format!("{name}, {{status, body}}"),
+            json!({"status":status,"body":body}),
+            terminal,
+        )
     }
 }
 fn rows() -> Vec<Row> {
@@ -164,6 +186,35 @@ fn rows() -> Vec<Row> {
         row("410", coded(410, "gone"), None),
         row("500", json!({"message":"internal","status":500}), None),
         row("no status", json!({"message":"connection reset"}), None),
+        shaped(
+            "403 store.binding",
+            403,
+            "{\"code\":\"store.binding\"}",
+            Some("store.binding"),
+        ),
+        shaped(
+            "403 stream.forbidden",
+            403,
+            "{\"code\":\"stream.forbidden\"}",
+            Some("stream.forbidden"),
+        ),
+        shaped(
+            "426 protocol.unsupported",
+            426,
+            "{\"code\":\"protocol.unsupported\"}",
+            Some("protocol.unsupported"),
+        ),
+        shaped("app 403", 403, "{\"code\":\"client.owner_mismatch\"}", None),
+        shaped("proxy HTML 403", 403, "<html>Forbidden</html>", None),
+        shaped("403 without a code", 403, "{}", None),
+        shaped("404", 404, "{\"code\":\"route.missing\"}", None),
+        shaped(
+            "409 context_mismatch",
+            409,
+            "{\"code\":\"context_mismatch\"}",
+            None,
+        ),
+        shaped("500", 500, "internal", None),
     ]);
     rows
 }
@@ -176,6 +227,7 @@ struct Server {
     error: Value,
     refused: bool,
     refresh_error: Option<Value>,
+    shaped: bool,
     hold: Vec<&'static str>,
     held: Vec<Value>,
     plans: u64,
@@ -217,7 +269,7 @@ impl Server {
                 let route = operation["route"].as_str().unwrap_or_default();
                 if !self.refused && self.refuse == Some(route) {
                     self.refused = true;
-                    self.answer(event, json!({"ok":false,"error":self.error}));
+                    self.refuse_with(event);
                 } else if self.hold.contains(&route) {
                     self.held.push(event.clone());
                 } else {
@@ -227,6 +279,22 @@ impl Server {
             }
             _ => {}
         }
+    }
+    /// Answer `event` with the row's failure, in its shape.
+    fn refuse_with(&self, event: &Value) {
+        let outcome = if self.shaped {
+            json!({"ok":true,"value":self.error})
+        } else {
+            json!({"ok":false,"error":self.error})
+        };
+        self.answer(event, outcome);
+    }
+    /// The requests the runtime has sent so far.
+    fn requests(&self) -> usize {
+        self.seen
+            .iter()
+            .filter(|e| e["operation"]["kind"] == "http")
+            .count()
     }
     /// What the server answers `route` when it does not refuse.
     fn response(&mut self, route: &str, operation: &Value) -> Value {
@@ -401,6 +469,7 @@ fn cell(row: &Row, column: Column) -> Result<(), String> {
         error: row.error.clone(),
         refused: false,
         refresh_error: row.refresh_error.clone(),
+        shaped: row.shaped,
         hold: vec![],
         held: vec![],
         plans: 0,
@@ -490,9 +559,19 @@ fn cell(row: &Row, column: Column) -> Result<(), String> {
         if column.mutation() && settled_call(&s.seen) {
             return Err("the refused Mutation settled".into());
         }
-        // Recovery: connect again to a server that answers.
+        // A direct call's refusal stopped every lane: what was held is
+        // answered, and nothing more is sent.
+        let sent = s.requests();
         s.refuse = None;
         s.release();
+        s.settle(100);
+        if s.requests() != sent {
+            return Err(format!(
+                "{} requests sent after the refusal",
+                s.requests() - sent
+            ));
+        }
+        // Recovery: connect again to a server that answers.
         connect(&s, "reconnect");
         bootstrap(&s, "boot-recovered", &subscription);
         s.until("the Bootstrap after connect", succeeds("boot-recovered"))?;
@@ -505,6 +584,25 @@ fn cell(row: &Row, column: Column) -> Result<(), String> {
         s.settle(20);
         if s.refusals() != 1 {
             return Err(format!("{} refusal reports after connect", s.refusals()));
+        }
+        // A refusal of the recovered connection is a new one: reported again,
+        // and the waiters fail again.
+        s.refuse = Some("action");
+        s.refused = false;
+        direct(&s, "second-call", Column::Query, false);
+        s.until("the second refusal's call", completes("second-call"))?;
+        s.until("the status shows the second refusal", |seen| {
+            bootstrap_phase(seen, &observer)
+                .is_some_and(|b| b["phase"] == "failed" && b["error"]["code"] == code)
+        })?;
+        bootstrap(&s, "boot-second", &subscription);
+        s.until(
+            "a Bootstrap after the second refusal fails at once",
+            fails_with("boot-second", code),
+        )?;
+        s.settle(50);
+        if s.refusals() != 2 {
+            return Err(format!("{} refusal reports for two", s.refusals()));
         }
     } else {
         s.release();
@@ -573,6 +671,77 @@ fn every_refusal_wherever_it_arrives() {
         cells.len(),
         failures.join("\n")
     );
+}
+
+/// Two refusals answered back to back in one connection (a Mutation's and a
+/// direct call's, either first) are one report.
+#[test]
+fn two_refusals_in_one_connection_are_reported_once() {
+    let rows = rows();
+    let mut failures = vec![];
+    for row in rows.iter().filter(|row| row.terminal.is_some()) {
+        for direct_first in [true, false] {
+            if let Err(e) = two_refusals(row, direct_first) {
+                failures.push(format!("{} (direct first: {direct_first}): {e}", row.name));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+fn two_refusals(row: &Row, direct_first: bool) -> Result<(), String> {
+    let code = row.terminal.unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let mut s = Server {
+        id: open(&d.path().join("db")),
+        seen: vec![],
+        refuse: None,
+        error: row.error.clone(),
+        refused: false,
+        refresh_error: None,
+        shaped: row.shaped,
+        hold: vec![],
+        held: vec![],
+        plans: 0,
+    };
+    s.until("open", completes("o"))?;
+    s.submit("sub", json!({"kind":"streamSubscribe","stream":"User:u"}));
+    s.until("subscribe", succeeds("sub"))?;
+    let subscribed = completed(&s.seen, "sub").unwrap()["value"].clone();
+    let subscription = subscribed["state"]["subscriptionId"].clone();
+    let observer = subscribed["observerId"].as_str().unwrap().to_string();
+    connect(&s, "connect");
+    bootstrap(&s, "boot", &subscription);
+    s.until("the Bootstrap", succeeds("boot"))?;
+    s.hold = vec!["push", "action"];
+    write(&s);
+    direct(&s, "call", Column::Query, false);
+    let start = Instant::now();
+    while s.held.len() < 2 {
+        if start.elapsed() > BOUND {
+            return Err("both requests were never sent".into());
+        }
+        s.pump();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut held = std::mem::take(&mut s.held);
+    held.sort_by_key(|e| (e["operation"]["route"] == "action") != direct_first);
+    for event in &held {
+        s.refuse_with(event);
+    }
+    s.until("the call", completes("call"))?;
+    s.until("the status shows the refusal", |seen| {
+        bootstrap_phase(seen, &observer)
+            .is_some_and(|b| b["phase"] == "failed" && b["error"]["code"] == code)
+    })?;
+    s.settle(100);
+    if s.refusals() != 1 {
+        return Err(format!("{} refusal reports", s.refusals()));
+    }
+    actor::detach(s.id);
+    if !actor::wait_closed(s.id, BOUND) {
+        return Err("close".into());
+    }
+    Ok(())
 }
 
 fn open(path: &std::path::Path) -> u64 {

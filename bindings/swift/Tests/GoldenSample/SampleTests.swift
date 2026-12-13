@@ -4,6 +4,7 @@
 // runtime serves.
 import Axton
 import Foundation
+import Synchronization
 import Testing
 
 @Suite struct GeneratedSampleTests {
@@ -29,10 +30,10 @@ import Testing
 
     // A create with defaults, through `Mutations`, seen by a typed watch.
     var watch = client.models.item.watch(where: ItemFilter(day: "d")).makeAsyncIterator()
-    #expect(try await watch.next() == [])
+    #expect(try await next(&watch) == [])
     let call = try await client.mutations.addItem(AddItemInput(item: ItemCreate(day: "d", kind: .text, text: "hi")))
     #expect(call.status == .pending)
-    let rows = try #require(try await watch.next())
+    let rows = try #require(try await next(&watch))
     #expect(rows.map(\.text) == ["hi"])
     let item = try #require(rows.first)
     #expect(try await client.models.item.get(item.identity) == item)
@@ -45,7 +46,7 @@ import Testing
       return try await tx.mutations.editItem(EditItemInput(item: EditItemItemUpdate(id: item.id, text: .null)))
     }
     #expect(edit.status == .pending)
-    #expect(try await watch.next()?.first?.text == nil)
+    #expect(try await next(&watch)?.first?.text == nil)
     #expect(try await client.models.item.query(where: ItemFilter(text: .null)).map(\.id) == [item.id])
     #expect(try await client.models.item.attachments(item.identity) == [])
 
@@ -58,6 +59,47 @@ import Testing
       #expect(error.code == "action.unavailable" && error.execution == .unknown)
     }
     await client.client.close()
-    #expect(try await watch.next() == nil)
+    #expect(try await next(&watch) == nil)
+  }
+}
+
+/// The iterator's next element, failing after ten seconds instead of
+/// hanging: the wait is raced in tasks of its own, so even an await that
+/// ignores cancellation cannot hold the run.
+private func next<I: AsyncIteratorProtocol & SendableMetatype>(_ iterator: inout I) async throws -> I.Element?
+where I.Element: Sendable {
+  let box = IteratorBox(iterator)
+  defer { iterator = box.iterator }
+  return try await withCheckedThrowingContinuation { continuation in
+    let waiter = Waiter(continuation)
+    let work = Task { waiter.resume(with: await box.next()) }
+    Task {
+      try? await Task.sleep(for: .seconds(10))
+      if waiter.resume(with: .failure(Timeout())) { work.cancel() }
+    }
+  }
+}
+
+private struct Timeout: Error, CustomStringConvertible {
+  var description: String { "timed out: the watch's next value" }
+}
+
+private final class Waiter<T: Sendable>: Sendable {
+  private let continuation: Mutex<CheckedContinuation<T, any Error>?>
+  init(_ continuation: CheckedContinuation<T, any Error>) { self.continuation = Mutex(continuation) }
+  @discardableResult
+  func resume(with result: Result<T, any Error>) -> Bool {
+    guard let continuation = continuation.withLock({ $0.take() }) else { return false }
+    continuation.resume(with: result)
+    return true
+  }
+}
+
+/// Carries an iterator into the racing task; only one caller uses it at a time.
+private final class IteratorBox<I: AsyncIteratorProtocol>: @unchecked Sendable {
+  var iterator: I
+  init(_ iterator: I) { self.iterator = iterator }
+  func next() async -> Result<I.Element?, any Error> {
+    do { return .success(try await iterator.next()) } catch { return .failure(error) }
   }
 }

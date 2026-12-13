@@ -3,12 +3,12 @@ import Foundation
 import Testing
 
 /// Expect `body` to throw an `AxtonError` with `code`.
-func expectAxtonError<T>(
-  _ code: AxtonError.Code, sourceLocation: SourceLocation = #_sourceLocation,
-  _ body: () async throws -> T
+func expectAxtonError<T: Sendable>(
+  _ code: AxtonError.Code, within seconds: Double = 10, sourceLocation: SourceLocation = #_sourceLocation,
+  _ body: @escaping @Sendable () async throws -> T
 ) async {
   do {
-    _ = try await body()
+    _ = try await within(seconds, "AxtonError \(code.rawValue)", body)
     Issue.record("expected AxtonError \(code.rawValue)", sourceLocation: sourceLocation)
   } catch let error as AxtonError {
     #expect(error.code == code, "\(error)", sourceLocation: sourceLocation)
@@ -19,12 +19,12 @@ func expectAxtonError<T>(
 
 /// Expect `body` to throw a `CallError` with `code`; answers it.
 @discardableResult
-func expectCallError<T>(
-  _ code: String, sourceLocation: SourceLocation = #_sourceLocation,
-  _ body: () async throws -> T
+func expectCallError<T: Sendable>(
+  _ code: String, within seconds: Double = 10, sourceLocation: SourceLocation = #_sourceLocation,
+  _ body: @escaping @Sendable () async throws -> T
 ) async -> CallError? {
   do {
-    _ = try await body()
+    _ = try await within(seconds, "CallError \(code)", body)
     Issue.record("expected CallError \(code)", sourceLocation: sourceLocation)
   } catch let error as CallError {
     #expect(error.code == code, "\(error)", sourceLocation: sourceLocation)
@@ -259,7 +259,7 @@ func expectCallError<T>(
       }
       for read in reads { read.cancel() }
       client = nil
-      for read in reads { _ = try? await read.value }
+      for read in reads { _ = try await read.result("a cancelled read") }
     }
     let all = released
     try await eventually(30, "every released bridge and wake box freed") {
@@ -277,7 +277,7 @@ func expectCallError<T>(
       withUnsafeCurrentTask { $0?.cancel() }
       return try await Client.open(at: file, schema: entrySchema, stream: "User:a")
     }
-    await #expect(throws: CancellationError.self) { _ = try await opening.value }
+    await #expect(throws: CancellationError.self) { _ = try await opening.value("the cancelled open") }
     // Released before `open` threw: no wait for a closing runtime.
     let client = try await Client.open(at: file, schema: entrySchema, stream: "User:a")
     await client.close()

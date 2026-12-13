@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// The compiled schema, embedded in generated code as JSON text.
 public struct Schema: Sendable {
@@ -180,20 +181,37 @@ public final class Client: Sendable {
   /// code. Cancelling the caller stops the wait; the load continues.
   public func bootstrap() async throws {
     try admit()
-    let subscribed = try await bridge.task(
-      ["kind": .string("streamSubscribe"), "stream": .string(bridge.stream)], cancellable: true,
-      onValue: { bridge, value in
-        bridge.adoptStatus(value)
-        return nil
-      })
-    guard let state = subscribed.value["state"]?.objectValue,
-      let subscription = state["subscriptionId"], case .int = subscription
-    else { throw mismatch(subscribed.value, "{observerId, state: {subscriptionId}}") }
-    _ = try await bridge.task(
-      [
-        "kind": .string("streamBootstrap"), "stream": .string(bridge.stream),
-        "subscriptionId": subscription,
-      ], cancellable: true)
+    let stream = bridge.stream
+    @Sendable func bootstrapCommand(_ subscription: JSONValue) -> Record {
+      ["kind": .string("streamBootstrap"), "stream": .string(stream), "subscriptionId": subscription]
+    }
+    // Once `streamSubscribe` is submitted, `streamBootstrap` follows even if
+    // the caller is cancelled meanwhile (§3.7): whichever side sees the
+    // cancellation and the answer second sends it, exactly once.
+    let handoff = BootstrapHandoff()
+    let subscribed = try await withTaskCancellationHandler {
+      try await bridge.task(
+        ["kind": .string("streamSubscribe"), "stream": .string(stream)], cancellable: true,
+        onValue: { bridge, value in
+          bridge.adoptStatus(value)
+          guard let state = value["state"]?.objectValue, let subscription = state["subscriptionId"],
+            case .int = subscription
+          else { throw mismatch(value, "{observerId, state: {subscriptionId}}") }
+          let send = handoff.state.withLock { handoff -> Bool in
+            guard handoff.abandoned else { return false }
+            handoff.sent = true
+            return true
+          }
+          // The caller stopped waiting: the load still starts.
+          if send { bridge.send(bootstrapCommand(subscription)) }
+          return nil
+        })
+    } onCancel: {
+      handoff.state.withLock { $0.abandoned = true }
+    }
+    guard !handoff.state.withLock({ $0.sent }) else { throw CancellationError() }
+    let subscription = subscribed.value["state"]?["subscriptionId"] ?? .null
+    _ = try await bridge.task(bootstrapCommand(subscription), cancellable: true, checksCancellation: false)
   }
 
   /// The bound Stream's connection and Bootstrap status: the current status,
@@ -448,4 +466,10 @@ public struct DivergedRecord: Sendable, Hashable {
   /// The queued Mutation whose replay failed.
   public let ordinal: Int?
   public let detail: JSONValue
+}
+
+/// Who sends a `bootstrap()` call's `streamBootstrap`: the caller, or the
+/// `streamSubscribe` answer when the caller was cancelled before it.
+private final class BootstrapHandoff: Sendable {
+  let state = Mutex<(abandoned: Bool, sent: Bool)>((false, false))
 }

@@ -26,7 +26,7 @@ import Testing
     #expect(carrier.commands("streamSubscribe").count == 1)
     #expect(await client.bridge.statusIterators == 2)
     second.cancel()
-    await second.value
+    try await second.value("the second iterator to end")
     #expect(two.endedCleanly)
     try await eventually(5, "one iterator left") { await client.bridge.statusIterators == 1 }
     #expect(carrier.commands("unwatch").isEmpty)
@@ -39,7 +39,7 @@ import Testing
     try await eventually(5, "the third iterator dropped") { await client.bridge.statusIterators == 1 }
     #expect(carrier.commands("streamSubscribe").count == 1)
     await client.close()
-    await first.value
+    try await first.value("the first iterator to end")
     #expect(one.endedCleanly)
   }
 
@@ -52,11 +52,11 @@ import Testing
     let (task, seen) = Collector.consume(client.watchStatus())
     try await eventually(5, "the first status") { seen.values.count == 1 }
     await client.close()
-    await task.value
+    try await task.value("the iterator to end on close")
     #expect(seen.endedCleanly)
     #expect(seen.values.count == 1)
     var late = client.watchStatus().makeAsyncIterator()
-    #expect(try await late.next() == nil)
+    #expect(try await next(&late, "a late iterator to end") == nil)
     #expect(await client.bridge.statusIterators == 0)
   }
 
@@ -79,7 +79,7 @@ import Testing
     try await SocketTests.waitFor(.live, seen, "live after the reset")
     #expect(!seen.values.contains { $0.connection == .stopped })
     await client.close()
-    await task.value
+    try await task.value("the iterator to end on close")
     #expect(seen.endedCleanly)
   }
 
@@ -99,12 +99,12 @@ import Testing
     #expect(seen.last?.initialized == true)
     #expect(backend.server.requests.contains { $0.path == "/base/sync/pull" })
     await client.close()
-    await task.value
+    try await task.value("the iterator to end on close")
 
     let offline = try await openWhenReleased(directory.file())
     try await within(5, "the bootstrap offline") { try await offline.bootstrap() }
     var iterator = offline.watchStatus().makeAsyncIterator()
-    let status = try await iterator.next()
+    let status = try await next(&iterator, "the offline status")
     #expect(status?.bootstrap == .complete && status?.connection == .offline)
     await offline.close()
   }
@@ -120,12 +120,12 @@ import Testing
     var waiting = Task { [client] in try await client.bootstrap() }
     try await eventually(5, "the bootstrap waiting") { carrier.commands("streamBootstrap").count == 1 }
     try await client.resetStore(discardPending: true)
-    await expectAxtonError(.subscriptionClosed) { try await waiting.value }
+    await expectAxtonError(.subscriptionClosed) { [waiting] in try await waiting.value }
 
     waiting = Task { [client] in try await client.bootstrap() }
     try await eventually(5, "the bootstrap waiting again") { carrier.commands("streamBootstrap").count == 2 }
     await client.close()
-    await expectAxtonError(.clientClosed) { try await waiting.value }
+    await expectAxtonError(.clientClosed) { [waiting] in try await waiting.value }
 
     let backend = try LiveBackend()
     let port = try await backend.start()
@@ -143,14 +143,42 @@ import Testing
     let cancelled = Task { [client] in try await client.bootstrap() }
     try await eventually(5, "the bootstrap waiting") { reopened.commands("streamBootstrap").count == 1 }
     cancelled.cancel()
-    await #expect(throws: CancellationError.self) { try await cancelled.value }
+    await #expect(throws: CancellationError.self) { try await cancelled.value("the cancelled bootstrap to end") }
     let (task, seen) = Collector.consume(client.watchStatus())
     try await client.connect(HTTPTests.configuration(port))
     try await eventually(10, "the load completed") { seen.last?.bootstrap == .complete }
     // Nothing else asked for it: the cancelled call's run went on.
     #expect(reopened.commands("streamBootstrap").count == 1)
     await client.close()
-    await task.value
+    try await task.value("the iterator to end on close")
+  }
+
+  /// Cancelled while its `streamSubscribe` is still unanswered, `bootstrap()`
+  /// stops waiting, and the answer still sends `streamBootstrap` (§3.7:
+  /// Bootstrap continues), which completes once connected.
+  @Test func bootstrapCancelledBeforeTheSubscribeAnswerStillStartsTheLoad() async throws {
+    let backend = try LiveBackend()
+    let port = try await backend.start()
+    defer { backend.stop() }
+    let directory = try TemporaryDirectory()
+    defer { directory.remove() }
+    let carrier = HoldingCarrier(holding: "streamSubscribe")
+    let client = try await Self.open(directory, carrier: carrier)
+    let cancelled = Task { [client] in try await client.bootstrap() }
+    try await eventually(5, "the subscribe held") { carrier.held }
+    cancelled.cancel()
+    await #expect(throws: CancellationError.self) { try await cancelled.value("the cancelled bootstrap") }
+    #expect(carrier.inner.commands("streamBootstrap").isEmpty)
+    carrier.release()
+    try await eventually(5, "the load requested after the answer") {
+      carrier.inner.commands("streamBootstrap").count == 1
+    }
+    let (task, seen) = Collector.consume(client.watchStatus())
+    try await client.connect(HTTPTests.configuration(port))
+    try await eventually(10, "the load completed") { seen.last?.bootstrap == .complete }
+    #expect(carrier.inner.commands("streamBootstrap").count == 1)
+    await client.close()
+    try await task.value("the iterator to end on close")
   }
 
   /// Inside a transaction body of the same client, `bootstrap()` is refused.
@@ -201,5 +229,59 @@ import Testing
     #expect(throws: AxtonError.self) { try StreamStatus(snapshot: snapshot("ready", "sleeping", "complete")) }
     #expect(throws: AxtonError.self) { try StreamStatus(snapshot: snapshot("ready", "live", "done")) }
     #expect(throws: AxtonError.self) { try StreamStatus(snapshot: snapshot("maybe", "live", "complete")) }
+  }
+}
+
+/// A `RecordingCarrier` that holds back the answer to the first task of one
+/// kind until `release()`, then wakes the client to drain it.
+final class HoldingCarrier: Carrier {
+  let inner = RecordingCarrier()
+  private let kind: String
+  private let state = Mutex<(requestId: String?, held: [JSONValue], released: Bool, context: UInt)>(
+    (nil, [], false, 0))
+
+  init(holding kind: String) { self.kind = kind }
+
+  /// The answer arrived and is being held.
+  var held: Bool { state.withLock { !$0.held.isEmpty } }
+
+  func open(_ request: String, context: UnsafeMutableRawPointer) -> (runtime: UInt64, error: String?) {
+    state.withLock { $0.context = UInt(bitPattern: context) }
+    return inner.open(request, context: context)
+  }
+
+  func submit(_ runtime: UInt64, _ message: String) -> String? {
+    if let envelope = try? JSONValue.parse(message), envelope["command"]?["kind"] == .string(kind),
+      let id = envelope["requestId"]?.stringValue
+    {
+      state.withLock { if $0.requestId == nil { $0.requestId = id } }
+    }
+    return inner.submit(runtime, message)
+  }
+
+  func drain(_ runtime: UInt64) -> String {
+    guard case .array(var events)? = try? JSONValue.parse(inner.drain(runtime)) else { return "[]" }
+    state.withLock { state in
+      if state.released {
+        events = state.held + events
+        state.held = []
+      } else if let id = state.requestId {
+        let isAnswer: (JSONValue) -> Bool = { $0["type"] == .string("taskCompleted") && $0["requestId"] == .string(id) }
+        state.held += events.filter(isAnswer)
+        events.removeAll(where: isAnswer)
+      }
+    }
+    return (try? JSONValue.array(events).encoded()) ?? "[]"
+  }
+
+  func detach(_ runtime: UInt64) { inner.detach(runtime) }
+
+  /// Deliver the held answer on the next drain, and wake the client for it.
+  func release() {
+    let context = state.withLock { state in
+      state.released = true
+      return state.context
+    }
+    if let context = UnsafeMutableRawPointer(bitPattern: context) { Unmanaged<WakeBox>.fromOpaque(context).takeUnretainedValue().continuation.yield() }
   }
 }

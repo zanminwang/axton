@@ -1,5 +1,6 @@
 @testable import Axton
 import Foundation
+import Synchronization
 
 /// The repository's `fixtures/schemas/entry.json` (Model `Entry`: `id`,
 /// `text`, nullable `note`) with the Mutation `PutEntry`, which creates an
@@ -117,23 +118,97 @@ func openWhenReleased(_ file: URL) async throws -> Client {
   }
 }
 
-/// Fail instead of hanging: run `body` with a deadline.
+/// Fail instead of hanging: run `body` with a deadline. On timeout `body`
+/// is cancelled and left behind, so even an await that ignores cancellation
+/// (a `Task`'s value, a continuation nobody resumes) fails here rather than
+/// hanging the run.
 func within<T: Sendable>(
   _ seconds: Double, _ what: String, _ body: @escaping @Sendable () async throws -> T
 ) async throws -> T {
-  try await withThrowingTaskGroup(of: T?.self) { group in
-    group.addTask { try await body() }
-    group.addTask {
-      try await Task.sleep(for: .seconds(seconds))
-      return nil
-    }
-    guard let first = try await group.next(), let value = first else {
-      group.cancelAll()
-      throw Timeout(what: what)
-    }
-    group.cancelAll()
-    return value
+  let outcome = Once<T>()
+  let work = Task { outcome.settle(await Result { try await body() }) }
+  let timer = Task {
+    try? await Task.sleep(for: .seconds(seconds))
+    if outcome.settle(.failure(Timeout(what: what))) { work.cancel() }
   }
+  defer { timer.cancel() }
+  return try await withTaskCancellationHandler {
+    try await outcome.value()
+  } onCancel: {
+    work.cancel()
+  }
+}
+
+/// A result settled once, by whichever side gets there first.
+private final class Once<T: Sendable>: Sendable {
+  private let state = Mutex<(result: Result<T, any Error>?, waiter: CheckedContinuation<T, any Error>?)>(
+    (nil, nil))
+
+  @discardableResult
+  func settle(_ result: Result<T, any Error>) -> Bool {
+    let waiter = state.withLock { state -> CheckedContinuation<T, any Error>?? in
+      guard state.result == nil else { return nil }
+      state.result = result
+      defer { state.waiter = nil }
+      return .some(state.waiter)
+    }
+    guard let waiter else { return false }
+    waiter?.resume(with: result)
+    return true
+  }
+
+  func value() async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+      let ready = state.withLock { state -> Result<T, any Error>? in
+        if state.result == nil { state.waiter = continuation }
+        return state.result
+      }
+      if let ready { continuation.resume(with: ready) }
+    }
+  }
+}
+
+extension Result where Failure == any Error {
+  init(catching body: () async throws -> Success) async {
+    do { self = .success(try await body()) } catch { self = .failure(error) }
+  }
+}
+
+extension Task where Failure == Never {
+  /// The task's value, failing after `seconds` instead of hanging.
+  @discardableResult
+  func value(within seconds: Double = 10, _ what: String) async throws -> Success {
+    try await within(seconds, what) { await self.value }
+  }
+}
+
+extension Task where Failure == any Error {
+  /// The task's value or error, failing after `seconds` instead of hanging.
+  @discardableResult
+  func value(within seconds: Double = 10, _ what: String) async throws -> Success {
+    try await within(seconds, what) { try await self.value }
+  }
+
+  /// The task's result, failing after `seconds` instead of hanging.
+  func result(within seconds: Double = 10, _ what: String) async throws -> Result<Success, any Error> {
+    try await within(seconds, what) { await self.result }
+  }
+}
+
+/// The iterator's next element, failing after `seconds` instead of hanging.
+func next<I: AsyncIteratorProtocol & SendableMetatype>(
+  _ iterator: inout I, within seconds: Double = 10, _ what: String
+) async throws -> I.Element? where I.Element: Sendable {
+  let box = IteratorBox(iterator)
+  defer { iterator = box.iterator }
+  return try await within(seconds, what) { try await box.next() }
+}
+
+/// Carries an iterator into `within`'s task; only one caller uses it at a time.
+private final class IteratorBox<I: AsyncIteratorProtocol>: @unchecked Sendable {
+  var iterator: I
+  init(_ iterator: I) { self.iterator = iterator }
+  func next() async throws -> I.Element? { try await iterator.next() }
 }
 
 struct Timeout: Error, CustomStringConvertible {

@@ -138,11 +138,14 @@ let calls = 0,
   prepares = 0;
 let fault = "";
 let injectedError;
+// Attempts of a `conflict` member that meet a real serialization failure.
+let conflicts = 0;
 function app(
   cfg = config,
   materializations = {},
   groupSize = 1,
   db = database,
+  extra = {},
 ) {
   const options = {
     config: cfg,
@@ -175,6 +178,17 @@ function app(
           ctx.streams(["User:alice", "User:other"]).track.todo({ id: extra });
         }
         if (args.mode === "refuse") throw new MutationRejected("write.no");
+        if (args.mode === "conflict" && conflicts > 0) {
+          conflicts--;
+          await ctx.tx.query(
+            "DO $$ BEGIN RAISE EXCEPTION 'forced conflict' USING ERRCODE = '40001'; END $$",
+          );
+        }
+        if (args.mode === "duplicate")
+          await ctx.tx.query("INSERT INTO sync_business VALUES($1,$2)", [
+            args.todo.id,
+            "again",
+          ]);
         if (args.mode === "transient" && fault === "handler") {
           fault = "";
           throw injectedError ?? new Error("temporary handler crash");
@@ -206,6 +220,7 @@ function app(
         );
       },
     },
+    ...extra,
     loaderHooks: {
       todo: {
         prepareForViewer: async ({ tx, ids, streams, invalidate }) => {
@@ -848,6 +863,77 @@ test("HTTP Batch endpoint replays identical ack and answers changed immutable bo
   } finally {
     await server.close();
   }
+});
+test("a conflict on every attempt answers 503 transaction.contention to onContention, never onError, and the resend is accepted", async () => {
+  const errors = [],
+    contended = [];
+  const a = app(config, {}, 1, pg(pool, { retries: 2 }), {
+    onError: (error) => errors.push(error),
+    onContention: (error) => contended.push(error),
+  });
+  const server = await a.listen({ port: 0 }),
+    s = store(),
+    r = batch(s, ["ok", "conflict", "ok"]);
+  conflicts = Infinity;
+  try {
+    const send = () =>
+      fetch(`${server.url}/sync/mutations`, {
+        method: "POST",
+        body: JSON.stringify(r),
+      });
+    const before = calls;
+    const busy = await send();
+    assert.equal(busy.status, 503);
+    assert.equal(busy.headers.get("retry-after"), "1");
+    assert.deepEqual(await busy.json(), { code: "transaction.contention" });
+    assert.equal(calls - before, 1 + 3, "the conflicting member ran on every attempt");
+    assert.deepEqual(errors, [], "a transient failure is not an error");
+    assert.equal(contended.length, 1);
+    assert.equal(contended[0].code, "40001");
+    // The member before it committed; the conflicting one changed nothing.
+    assert.equal((await state(s)).progress, "1");
+    conflicts = 0;
+    const accepted = await send();
+    assert.equal(accepted.status, 200);
+    assert.deepEqual(
+      (await accepted.json()).results.map((x) => x.outcome.kind),
+      ["accepted", "accepted", "accepted"],
+    );
+    assert.equal(calls - before, 1 + 3 + 2, "the saved member did not run again");
+  } finally {
+    conflicts = 0;
+    await server.close();
+  }
+});
+test("a non-transient database failure the host names settles that member as refused and the Batch goes on", async () => {
+  const s = store(),
+    r = batch(s, ["ok", "duplicate", "ok"]),
+    errors = [];
+  const a = app(config, {}, 8, database, {
+    onError: (error) => errors.push(error),
+    translateRejection: (error) =>
+      error?.code === "23505" ? "write.duplicate" : undefined,
+  });
+  const ack = JSON.parse(await a.push("alice", JSON.stringify(r)));
+  assert.deepEqual(
+    ack.results.map((x) => [x.outcome.kind, x.outcome.code]),
+    [
+      ["accepted", undefined],
+      ["rejected", "write.duplicate"],
+      ["accepted", undefined],
+    ],
+  );
+  // The refused member's own writes rolled back with its savepoint.
+  assert.deepEqual(
+    (
+      await q("SELECT id FROM sync_business WHERE id LIKE $1 ORDER BY id", [
+        s + "-%",
+      ])
+    ).map((x) => x.id),
+    [`${s}-1-0`, `${s}-1-2`],
+  );
+  assert.deepEqual(errors, []);
+  assert.deepEqual(JSON.parse(await a.push("alice", JSON.stringify(r))), ack);
 });
 test("raw SQLSTATE and wrapped Prisma retry errors survive Handler and Loader native callbacks", async () => {
   const errors = [

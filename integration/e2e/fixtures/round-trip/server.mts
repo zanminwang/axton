@@ -24,9 +24,16 @@ export async function createExample(
   const db = new PrismaClient();
   let calls = 0;
   let loaderCalls = 0;
+  // While set, every editEntry attempt meets a real serialization failure.
+  let conflicting = false;
+  let contentions = 0;
   const mutations: Mutations<Tx> = {
     async editEntry({ ctx, args }) {
       calls++;
+      if (conflicting)
+        await ctx.tx.$executeRawUnsafe(
+          "DO $$ BEGIN RAISE EXCEPTION 'forced conflict' USING ERRCODE = '40001'; END $$",
+        );
       const { id, ...patch } = args.entry;
       if (patch.text === "reject") throw new CallRejected("entry.denied");
       await ctx.tx.entry.update({
@@ -73,6 +80,9 @@ export async function createExample(
         return;
       unexpected.push(error);
     },
+    onContention() {
+      contentions++;
+    },
     authenticate: options.authenticate ?? devAuth(),
     authorizeStream: (viewer, stream) => stream === `User:${viewer}`,
     mutations,
@@ -98,6 +108,13 @@ export async function createExample(
     },
     get handlerCalls() {
       return calls;
+    },
+    /** Requests answered `503 transaction.contention`. */
+    get contentions() {
+      return contentions;
+    },
+    conflict(on: boolean) {
+      conflicting = on;
     },
     async initialize() {
       const migration = await readFile(

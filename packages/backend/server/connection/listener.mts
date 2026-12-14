@@ -9,8 +9,9 @@ export function createListener(options: {
   admit: Admission;
   ready(): Promise<void>;
   onError(error: unknown): void;
+  onContention?: ((error: unknown) => void) | undefined;
 }) {
-  const { backend, admit, ready, onError } = options;
+  const { backend, admit, ready, onError, onContention } = options;
   return async ({
     port,
     host = "127.0.0.1",
@@ -21,7 +22,12 @@ export function createListener(options: {
     await ready();
     let stopping = false;
     const requests = new Set<Promise<void>>();
-    const handler = createHttpHandler({ backend, admit, onError });
+    const handler = createHttpHandler({
+      backend,
+      admit,
+      onError,
+      onContention,
+    });
     const server = createServer((request, response) => {
       if (stopping) {
         response.writeHead(503, { connection: "close" });
@@ -39,6 +45,7 @@ export function createListener(options: {
       backend,
       admit,
       onError,
+      onContention,
     });
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error) => reject(error);

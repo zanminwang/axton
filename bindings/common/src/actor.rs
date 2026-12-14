@@ -489,11 +489,15 @@ fn run(
             Mail::Worker(message) => match *message {
                 WorkerMessage::Opened(result) => match result {
                     Ok((opened, status)) => {
-                        control = Some(axton_client::sync::Control::with_bootstrap_prefetch(
-                            status,
-                            std::env::var("AXTON_EXPERIMENTAL_BOOTSTRAP_PREFETCH").as_deref()
-                                != Ok("0"),
-                        ));
+                        let mut opened_control =
+                            axton_client::sync::Control::with_bootstrap_prefetch(
+                                status,
+                                std::env::var("AXTON_EXPERIMENTAL_BOOTSTRAP_PREFETCH").as_deref()
+                                    != Ok("0"),
+                            );
+                        // Clients that failed together must not retry together.
+                        opened_control.seed_jitter(facts().1);
+                        control = Some(opened_control);
                         outbox.publish(vec![Event::TaskCompleted {
                             request_id: request_id.clone(),
                             ok: true,

@@ -301,6 +301,11 @@ impl Server {
     }
 
     fn answer_pull(&mut self) {
+        self.answer_pull_with("pulled")
+    }
+
+    /// Answer the pull with record `key` at its end.
+    fn answer_pull_with(&mut self, key: &str) {
         let (id, body) = self.take_http(HttpRoute::Pull);
         let request: wire::DeltaRequest = serde_json::from_str(&body).unwrap();
         let delivery = wire::freeze_delivery(
@@ -314,7 +319,7 @@ impl Server {
             vec![wire::DeliveryUnit {
                 index: 0,
                 through: Some(request.through),
-                changes: vec![change("pulled", request.through)],
+                changes: vec![change(key, request.through)],
             }],
             500,
         )
@@ -821,4 +826,187 @@ fn retry_delay_scenario_matrix() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// A transient host failure (AXTON-40): the server ran out of its own retries
+// on a transaction conflict and answered the push `503 {code:
+// "transaction.contention"}`. The client keeps the frozen Batch, sends that
+// same push again on its own growing, jittered delay, keeps the socket, and
+// nothing else sends it sooner.
+
+const CONTENTION: [u64; 7] = [1000, 2000, 4000, 8000, 16000, 30000, 30000];
+
+impl Server {
+    fn fail_with(&mut self, id: &str, status: u16, code: Option<&str>) {
+        let outcome = EffectOutcome {
+            ok: false,
+            value: None,
+            error: Some(EffectError {
+                message: format!("push failed: {status}"),
+                status: Some(status),
+                refusal: None,
+                retry: false,
+                code: code.map(str::to_string),
+            }),
+        };
+        self.control.receive(id, outcome, self.clock).unwrap();
+        self.run_store();
+    }
+
+    /// The push is answered `503 {code: "transaction.contention"}`; returns
+    /// the request that was sent.
+    fn contend(&mut self) -> wire::MutationRequest {
+        let (id, body) = self.take_http(HttpRoute::Push);
+        self.fail_with(&id, 503, Some("transaction.contention"));
+        serde_json::from_str(&body).unwrap()
+    }
+
+    /// A local write of another Entry, `id`.
+    fn write(&mut self, id: &str) {
+        self.runtime
+            .client()
+            .transaction(|tx| {
+                tx.submit_mutation(
+                    "Write",
+                    1,
+                    json!({"entry": {"id": id, "text": id, "note": null}}),
+                )
+            })
+            .unwrap();
+        self.control.wake();
+        self.run_store();
+    }
+
+    fn issued(&mut self, route: HttpRoute) -> bool {
+        self.collect();
+        self.effects.iter().any(
+            |(_, operation)| matches!(operation, Operation::Http { route: r, .. } if *r == route),
+        )
+    }
+}
+
+/// A connected client whose queued Write has been pushed.
+fn pushing() -> (tempfile::TempDir, Server) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = Server::new(&directory.path().join("db"), 0, true);
+    server.handshake_ok();
+    server.socket_admitted();
+    assert!(server.issued(HttpRoute::Push), "the queued Write is pushed");
+    (directory, server)
+}
+
+#[test]
+fn a_contended_push_is_sent_again_alone_after_a_growing_delay() {
+    let (_directory, mut server) = pushing();
+    let first = server.contend();
+    let mut delays = vec![];
+    for _ in CONTENTION {
+        delays.push(server.retry());
+        assert!(
+            !server.issued(HttpRoute::Handshake),
+            "a contended push does not reconnect"
+        );
+        let again = server.contend();
+        assert_eq!(
+            (again.batch_id, &again.digest, again.mutations.len()),
+            (first.batch_id, &first.digest, 1),
+            "the same frozen Batch"
+        );
+    }
+    assert_eq!(delays, CONTENTION);
+    // The socket stayed open: it still delivers.
+    server.commit();
+    assert_eq!(
+        server.runtime.client().store_status().unwrap().cursor,
+        Some(1)
+    );
+    // It settles once the server can run it.
+    server.retry();
+    server.ack_push();
+    server.assert_no_failure();
+}
+
+#[test]
+fn nothing_sends_a_contended_push_before_its_delay_ends() {
+    let (_directory, mut server) = pushing();
+    let first = server.contend();
+    // A live delivery commits and a new local act is written while it waits.
+    server.commit();
+    server.write("later");
+    assert!(
+        !server.issued(HttpRoute::Push),
+        "no push before the delay ends"
+    );
+    assert_eq!(server.retry(), 1000);
+    let again = server.contend();
+    // The act written later waits behind the frozen Batch.
+    assert_eq!((again.batch_id, again.mutations.len()), (first.batch_id, 1));
+}
+
+#[test]
+fn nothing_sends_a_failed_push_before_the_retry_timer_fires() {
+    let (_directory, mut server) = pushing();
+    let (push, _) = server.take_http(HttpRoute::Push);
+    server.fail_with(&push, 500, Some("server"));
+    server.commit();
+    assert!(
+        !server.issued(HttpRoute::Push),
+        "no push before the retry timer fires"
+    );
+    assert_eq!(server.retry(), 500);
+    server.handshake_ok();
+    server.socket_admitted();
+    assert!(
+        server.issued(HttpRoute::Push),
+        "sent again after reconnecting"
+    );
+}
+
+#[test]
+fn an_acknowledgement_resets_the_contention_delay() {
+    let (_directory, mut server) = pushing();
+    server.contend();
+    assert_eq!(server.retry(), 1000);
+    server.contend();
+    assert_eq!(server.retry(), 2000);
+    server.ack_push();
+    // The accepted Write arrives on the Stream and settles; then the next
+    // act is pushed in a new Batch.
+    server.answer_pull_with("e");
+    server.write("next");
+    server.contend();
+    assert_eq!(server.retry(), 1000);
+}
+
+#[test]
+fn seeded_retry_delays_are_jittered_below_their_ceiling() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = Server::new(&directory.path().join("db"), 0, true);
+    server.control.seed_jitter(0x5eed);
+    let outage = server.outage(8);
+    let ceilings = climbing(8);
+    for (delay, ceiling) in outage.iter().zip(&ceilings) {
+        assert!(
+            (ceiling / 2..=*ceiling).contains(delay),
+            "{delay} outside [{}, {ceiling}]",
+            ceiling / 2
+        );
+    }
+    assert_ne!(outage, ceilings, "jittered");
+    server.handshake_ok();
+    server.socket_admitted();
+    server.contend();
+    let mut contended = vec![];
+    for _ in CONTENTION {
+        contended.push(server.retry());
+        server.contend();
+    }
+    for (delay, ceiling) in contended.iter().zip(CONTENTION) {
+        assert!(
+            (ceiling / 2..=ceiling).contains(delay),
+            "{delay} outside [{}, {ceiling}]",
+            ceiling / 2
+        );
+    }
+    assert_ne!(contended, CONTENTION, "jittered");
 }

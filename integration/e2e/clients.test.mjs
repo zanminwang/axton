@@ -302,6 +302,56 @@ scenario(
   },
 );
 
+scenario(
+  "a conflict on every server retry: the edit waits with back-off, survives a restart, and settles in order",
+  [
+    ["pending while every attempt conflicts", 1],
+    ["server while every attempt conflicts", "Hello from the server"],
+    ["answered as contention, 2 to 4 times in 4 s", true],
+    ["pending after a restart", 1],
+    ["server once the conflict clears", "contended"],
+    ["pending after", 0],
+    ["pending behind the conflict", 2],
+    ["refused after contention", { kind: "CallError", code: "entry.denied" }],
+    ["the later edit, after it", { text: "after" }],
+    ["server", "after"],
+  ],
+  async (c, record) => {
+    const path = join(c.dir, "contended.sqlite");
+    const x = await c.open(undefined, { path });
+    await x.op("bootstrap");
+    await c.backend.call("conflict", { on: true });
+    const before = await c.backend.call("contentions");
+    await x.op("edit", { key: "entry-1", text: " contended ", handle: "a" });
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    record("pending while every attempt conflicts", await x.op("pending"));
+    record("server while every attempt conflicts", await c.text());
+    const contended = (await c.backend.call("contentions")) - before;
+    record("answered as contention, 2 to 4 times in 4 s", contended >= 2 && contended <= 4);
+    // The app is killed while the edit waits for its next attempt.
+    await x.kill();
+    const y = await c.open(undefined, { path });
+    record("pending after a restart", await y.op("pending"));
+    await c.backend.call("conflict", { on: false });
+    await until(async () => (await c.text()) === "contended", "the contended edit", 40000);
+    record("server once the conflict clears", await c.text());
+    await until(async () => (await y.op("pending")) === 0, "settled");
+    record("pending after", await y.op("pending"));
+    // A refused edit and a later one, both queued behind a conflict.
+    await y.op("pause");
+    await y.op("edit", { key: "entry-1", text: "reject", handle: "r" });
+    await y.op("edit", { key: "entry-1", text: " after ", handle: "s" });
+    await c.backend.call("conflict", { on: true });
+    await y.op("resume");
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    record("pending behind the conflict", await y.op("pending"));
+    await c.backend.call("conflict", { on: false });
+    record("refused after contention", (await y.outcome("wait", { handle: "r" })).error);
+    record("the later edit, after it", await y.op("wait", { handle: "s" }));
+    record("server", await c.text());
+  },
+);
+
 // `watchStatus()` exists only in Swift (the one addition to the Dart surface).
 scenario(
   "watchStatus follows the real connection",

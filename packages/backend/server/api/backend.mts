@@ -252,16 +252,28 @@ export interface BackendOptions<T> {
   native?: Native;
   /**
    * Called for every non-business error the host catches: a thrown handler
-   * or loader error (answered as `handler.failed`/`loader.failed`, visible
-   * to the client only as that mutation's rejection code), and every
-   * server-side failure clients see only as `{ code: "server" }` -
-   * authenticate throws, persistence faults, loader defects, live drain
-   * failures. A handler or loader failure is reported from inside the
+   * or loader error, and every server-side failure clients see only as
+   * `{ code: "server" }` - authenticate throws, persistence faults, loader
+   * defects, live drain failures. Such an error is not saved as the
+   * mutation's outcome: it aborts the delivery's transaction and the client
+   * sends the Batch again later. To settle a known non-transient failure as
+   * that mutation's refusal, throw `MutationRejected` or name it in
+   * `translateRejection`. A handler or loader failure is reported from inside the
    * application transaction, before it commits: when that transaction is
    * then retried after a serialization failure, the same failure can be
    * reported again, once per attempt.
    */
   onError?: (error: unknown) => void;
+  /**
+   * Called, instead of `onError`, for a request that failed with a
+   * transaction conflict after the database adapter's own retries
+   * (`isRetryableTransactionError`): serialization failure, deadlock or
+   * `transaction.conflict`. That is load, not a defect: the request is
+   * answered `503 {code: "transaction.contention"}` with `Retry-After` (a
+   * live socket closes with 1013), nothing it did is kept, and the client
+   * sends it again after its own backoff. Default: ignored.
+   */
+  onContention?: (error: unknown) => void;
 }
 class WakeHub {
   private listeners = new Map<string, Set<() => void>>();
@@ -479,11 +491,8 @@ export function createBackend<T, External extends object = TransactionCall<T>>(
    * Rejection versus failure: a business error a handler or loader raises on
    * purpose (`MutationRejected`, or one `translateRejection` recognizes)
    * rejects only that mutation with its stable code. Any other thrown error
-   * is a defect: reported to `onError` and answered as a failure, which also
-   * rejects only that mutation (`handler.failed` or `loader.failed`), but
-   * carries the thrown message as data instead of a machine code. Only a
-   * persistence fault - outside these try blocks - still aborts the whole
-   * delivery.
+   * is a defect: reported to `onError`, and the host rethrows it, so it
+   * aborts the delivery's transaction and stays retryable.
    */
   const refusal = (
     error: unknown,
@@ -741,6 +750,7 @@ export function createBackend<T, External extends object = TransactionCall<T>>(
     admit: createAdmission(options),
     ready,
     onError,
+    ...(options.onContention ? { onContention: options.onContention } : {}),
   });
   return { ...api, listen };
 }

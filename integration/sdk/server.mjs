@@ -40,6 +40,7 @@ export async function host({
     responses = [],
     errors = [],
     rawErrors = [],
+    contended = [],
     transactions = [];
   let snapshotFailure = false;
   const loader = async ({ tx, ids, userId }) => {
@@ -86,6 +87,7 @@ export async function host({
       if (process.env.AXTON_GATE_TRACE)
         console.error("host error", String(error));
     },
+    onContention: (error) => contended.push(error),
     mutations: {
       publish: async ({ ctx, args }) => {
         executions.push(args.entry.id);
@@ -358,6 +360,7 @@ export async function host({
     responses,
     errors,
     rawErrors,
+    contended,
     transactions,
     url: `http://127.0.0.1:${proxy.address().port}`,
     holdHandshake() {

@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.6.0](https://github.com/zanminwang/axton/compare/v0.5.8...v0.6.0) (2026-12-14)
+
+
+### ⚠ BREAKING CHANGES
+
+* drop the 05 naming ([#290](https://github.com/zanminwang/axton/issues/290))
+* a Store holds a projection and a Mutation queue, nothing else ([#289](https://github.com/zanminwang/axton/issues/289))
+* upgrade a Store by overwrite; the Batch carries no schema version ([#288](https://github.com/zanminwang/axton/issues/288))
+* stream-only downlink, removing /sync/materialize ([#285](https://github.com/zanminwang/axton/issues/285))
+
+### Features
+
+* stream-only downlink, removing /sync/materialize ([#285](https://github.com/zanminwang/axton/issues/285)) ([6cb382a](https://github.com/zanminwang/axton/commit/6cb382a322567d763cfdf291dfe7d8eafa8ef1e6))
+* Swift client runtime: bridge, lifecycle, reads, writes, HTTP and timers (AXTON-29, part 1) ([#295](https://github.com/zanminwang/axton/issues/295)) ([34b7942](https://github.com/zanminwang/axton/commit/34b794207cae2a39450f6c13f493b1698c78187b))
+* Swift package for the mobile C interface (AXTON-27) ([#292](https://github.com/zanminwang/axton/issues/292)) ([41f0ff7](https://github.com/zanminwang/axton/commit/41f0ff7f3d2c6991fa165d5951d08a0f6aca5654))
+* upgrade a Store by overwrite; the Batch carries no schema version ([#288](https://github.com/zanminwang/axton/issues/288)) ([bf64dab](https://github.com/zanminwang/axton/commit/bf64dab7e288bb414bc73fdd99615520e4181a1f))
+
+
+### Bug Fixes
+
+* **client:** whole-number Floats settle (AXTON-37) ([#303](https://github.com/zanminwang/axton/issues/303)) ([8c97638](https://github.com/zanminwang/axton/commit/8c97638b5420b329e3437f507be38b390a7dbaea))
+* keep sync retry backoff across a successful handshake (AXTON-33) ([#296](https://github.com/zanminwang/axton/issues/296)) ([ab2bdfe](https://github.com/zanminwang/axton/commit/ab2bdfebb994ce097097d9812ea3d96f433bfca0))
+
+
+### Code Refactoring
+
+* a Store holds a projection and a Mutation queue, nothing else ([#289](https://github.com/zanminwang/axton/issues/289)) ([bd46f42](https://github.com/zanminwang/axton/commit/bd46f42b2fcec3d81fbd3e271b8b22c61de79923))
+* drop the 05 naming ([#290](https://github.com/zanminwang/axton/issues/290)) ([0b5e405](https://github.com/zanminwang/axton/commit/0b5e405d5b74c232294073763f21b6bbf84e8660))
+
 ## [0.5.8](https://github.com/zanminwang/axton/compare/v0.5.7...v0.5.8) (2026-10-29)
 
 

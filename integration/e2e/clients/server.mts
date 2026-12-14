@@ -44,6 +44,11 @@ const ops: Record<string, (message: any) => Promise<unknown> | unknown> = {
     return (await app.db.entry.findUnique({ where: { id: key } })) ?? null;
   },
   handlerCalls: () => app.handlerCalls,
+  contentions: () => app.contentions,
+  conflict({ on }) {
+    app.conflict(on);
+    return null;
+  },
   /** How many Stores the server has bound to a principal. */
   async stores() {
     const [{ n }] = await app.db.$queryRawUnsafe<{ n: number }[]>(

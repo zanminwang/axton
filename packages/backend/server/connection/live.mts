@@ -2,6 +2,7 @@ import { STATUS_CODES, type IncomingMessage, type Server } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, WebSocket } from "ws";
 import { EngineError } from "../bindings/native.mts";
+import { isRetryableTransactionError } from "../bindings/retryable.mts";
 import {
   ADMISSION_HEADER,
   type Admission,
@@ -42,6 +43,7 @@ export function attachLive(
     admit: Admission;
     maxPayloadBytes?: number;
     onError?: (error: unknown) => void;
+    onContention?: ((error: unknown) => void) | undefined;
   },
 ) {
   const sockets = new WebSocketServer({
@@ -117,6 +119,7 @@ export function attachLive(
           owner!,
           options.backend,
           options.onError,
+          options.onContention,
         );
         sessions.add(session);
         void session.then(
@@ -159,6 +162,7 @@ async function serveLive(
   owner: string,
   backend: LiveBackend,
   onError?: (error: unknown) => void,
+  onContention?: (error: unknown) => void,
 ): Promise<void> {
   const cleanups: (() => void)[] = [];
   const pulls = new Set<Promise<void>>();
@@ -180,6 +184,13 @@ async function serveLive(
   let released = false;
   const open = () => connection.readyState === WebSocket.OPEN;
   const fail = (error: unknown) => {
+    // A transaction conflict that outlasted the adapter's retries is
+    // transient: the client reconnects on its backoff ("try again later").
+    if (isRetryableTransactionError(error)) {
+      onContention?.(error);
+      if (open()) connection.close(1013, "transaction.contention");
+      return;
+    }
     onError?.(error);
     if (open()) connection.close(1011, "server");
   };
@@ -250,6 +261,11 @@ async function serveLive(
       connection.once("error", () => resolve());
     });
   } catch (error) {
+    if (isRetryableTransactionError(error)) {
+      onContention?.(error);
+      if (open()) connection.close(1013, "transaction.contention");
+      return;
+    }
     // A malformed subscribe or a refused read-contract declaration is the
     // client's fault: closed as a protocol violation, not reported as a failure.
     const refused =

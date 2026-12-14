@@ -19,20 +19,26 @@ import { GeneratedClient as VersionedClient } from "./versioned/client.ts";
 import { host } from "./server.mjs";
 import { isRetryableTransactionError } from "../../packages/backend/server/bindings/retryable.mts";
 
+// An exhausted transaction conflict is contention, not an error: it reaches
+// `onContention` once and never `onError`.
 const assertReportedExhaustion = (h) => {
   const escaped = h.transactions.filter((tx) => tx.outcome === "escaped");
+  assert.ok(
+    !h.rawErrors.some((error) => isRetryableTransactionError(error)),
+    "a transaction conflict never reaches onError",
+  );
   assert.equal(
-    h.rawErrors.length,
+    h.contended.length,
     escaped.length,
     "each exhausted transaction is reported once",
   );
   for (const tx of escaped)
     assert.equal(
-      h.rawErrors.filter((error) => error === tx.error).length,
+      h.contended.filter((error) => error === tx.error).length,
       1,
       "each escape reports the same raw object exactly once",
     );
-  for (const error of h.rawErrors) {
+  for (const error of h.contended) {
     const matches = escaped.filter((tx) => tx.error === error);
     assert.equal(
       matches.length,
@@ -232,8 +238,8 @@ if (process.argv[2] === "enqueue-child") {
       error,
       attempts,
     });
-    const check = (rawErrors, transactions) =>
-      assertReportedExhaustion({ rawErrors, transactions });
+    const check = (contended, transactions) =>
+      assertReportedExhaustion({ contended, rawErrors: [], transactions });
     assert.throws(() => check([retryable], []));
     assert.throws(() => check([], [escape(retryable)]));
     assert.throws(() => check([handler], [escape(handler)]));
@@ -245,7 +251,7 @@ if (process.argv[2] === "enqueue-child") {
       check([retryable], [escape(retryable), escape(retryable)]),
     );
   });
-  test("bounded transaction exhaustion reports the original fault over HTTP and the SDK recovers", async () => {
+  test("bounded transaction exhaustion is answered as contention over HTTP and the SDK recovers", async () => {
     const failures = Array.from({ length: 4 }, () =>
       Object.assign(new Error("injected transaction serialization conflict"), {
         code: "40001",
@@ -292,17 +298,20 @@ if (process.argv[2] === "enqueue-child") {
         entries: 0,
       });
       assert.equal(
-        h.rawErrors.filter((error) => error === failures[3]).length,
+        h.contended.filter((error) => error === failures[3]).length,
         1,
       );
       assert.ok(
-        !h.rawErrors.includes(failures[0]) &&
-          !h.rawErrors.includes(failures[1]) &&
-          !h.rawErrors.includes(failures[2]),
+        !h.contended.includes(failures[0]) &&
+          !h.contended.includes(failures[1]) &&
+          !h.contended.includes(failures[2]),
       );
-      const response = h.responses.find((response) => response.status === 500);
+      assert.deepEqual(h.rawErrors, []);
+      const response = h.responses.find((response) => response.status === 503);
       assert.equal(response.route, "/sync/handshake");
-      assert.deepEqual(JSON.parse(response.body), { code: "server" });
+      assert.deepEqual(JSON.parse(response.body), {
+        code: "transaction.contention",
+      });
       assert.ok(
         h.responses.some(
           (response) =>

@@ -1,9 +1,13 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { EngineError } from "../bindings/native.mts";
+import { isRetryableTransactionError } from "../bindings/retryable.mts";
 import { ADMISSION_HEADER, type Admission } from "./admission.mts";
 
 /**
- * Engine codes with a client-visible HTTP status. Every other failure is a
+ * Engine codes with a client-visible HTTP status. A transaction conflict that
+ * outlasted the database adapter's retries is transient: handed to
+ * `onContention` and answered `503 {code: "transaction.contention"}` with
+ * `Retry-After`, which clients retry later. Every other failure is a
  * server-side defect: reported to `onError` and answered `500 {code: "server"}`.
  */
 const HTTP_STATUS_BY_CODE: Readonly<Record<string, number>> = {
@@ -33,13 +37,19 @@ export function createHttpHandler(options: {
   admit: Admission;
   maxBodyBytes?: number;
   onError?: (error: unknown) => void;
+  onContention?: ((error: unknown) => void) | undefined;
 }): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
   return async (request, response) => {
-    const send = (status: number, value: unknown) => {
+    const send = (
+      status: number,
+      value: unknown,
+      headers: Record<string, string> = {},
+    ) => {
       if (response.destroyed || response.writableEnded) return;
       response.writeHead(status, {
         "content-type": "application/json; charset=utf-8",
         "cache-control": "no-store",
+        ...headers,
       });
       response.end(typeof value === "string" ? value : JSON.stringify(value));
     };
@@ -117,6 +127,11 @@ export function createHttpHandler(options: {
           : undefined;
       if (error instanceof EngineError && status !== undefined) {
         send(status, { code: error.code, ...(error.details ?? {}) });
+        return;
+      }
+      if (isRetryableTransactionError(error)) {
+        options.onContention?.(error);
+        send(503, { code: "transaction.contention" }, { "retry-after": "1" });
         return;
       }
       options.onError?.(error);

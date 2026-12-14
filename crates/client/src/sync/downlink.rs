@@ -16,6 +16,9 @@ enum Flight {
     Socket,
     Expire,
     Retry,
+    /// The push's own retry timer after a transient host failure
+    /// ([`CONTENTION`]): firing it sends the frozen Batch again.
+    PushRetry,
     Refresh,
 }
 /// A socket that stayed up this long after the server's acknowledgement
@@ -25,6 +28,10 @@ enum Flight {
 /// request was sent this long after the acknowledgement: the pull and push a
 /// reconnect sends at once must keep backing off however slowly they fail.
 const HEALTHY_SOCKET_MS: u64 = 5_000;
+/// The code of a transient host failure: the server ran out of its own
+/// retries on a transaction conflict and answered `503` with it. Only the
+/// push is sent again, on its own delay; the connection stays.
+pub const CONTENTION: &str = "transaction.contention";
 pub struct Control {
     context: wire::RequestContext,
     status: StoreStatus,
@@ -65,6 +72,12 @@ pub struct Control {
     refresh_auth: bool,
     refreshing: bool,
     refresh_waiters: Vec<Flight>,
+    /// Consecutive [`CONTENTION`] answers to the push since its last
+    /// acknowledgement; sets the push's own retry delay.
+    contended: u32,
+    /// Jitter state: `None` (the default) never jitters, so delays are
+    /// exact; the runtime seeds it from its entropy.
+    jitter: Option<u64>,
 }
 impl Control {
     pub fn new(status: StoreStatus) -> Self {
@@ -99,7 +112,28 @@ impl Control {
             refresh_auth: false,
             refreshing: false,
             refresh_waiters: vec![],
+            contended: 0,
+            jitter: None,
         }
+    }
+    /// Jitter every retry delay from now on: each is drawn from the upper
+    /// half of its ceiling, so clients that failed together do not retry
+    /// together.
+    pub fn seed_jitter(&mut self, seed: u64) {
+        self.jitter = Some(seed);
+    }
+    /// `ceiling`, or a draw from `[ceiling / 2, ceiling]` once seeded.
+    fn jittered(&mut self, ceiling: u64) -> u64 {
+        let Some(state) = &mut self.jitter else {
+            return ceiling;
+        };
+        // splitmix64
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ceiling - z % (ceiling / 2 + 1)
     }
     pub fn set_refresh_auth(&mut self, enabled: bool) {
         self.refresh_auth = enabled;
@@ -190,11 +224,17 @@ impl Control {
         self.stop();
         self.paused = true;
     }
+    /// Freeze and send the next push, unless one is in flight or a retry
+    /// timer is pending: a failed push waits for its timer, whatever else
+    /// commits meanwhile.
     pub fn wake(&mut self) {
         if self.connected
             && !self.wake_after_needs
             && !self.freezing
-            && !self.flights.values().any(|f| matches!(f, Flight::Push(_)))
+            && !self
+                .flights
+                .values()
+                .any(|f| matches!(f, Flight::Push(_) | Flight::Retry | Flight::PushRetry))
         {
             self.freezing = true;
             self.jobs.push_back(StoreCommand::Freeze)
@@ -295,6 +335,31 @@ impl Control {
                 self.refresh_waiters.clear();
             }
             self.flights.remove(id);
+            // A transient host failure: the same frozen Batch goes again on
+            // the push's own delay, the connection untouched.
+            if let (Flight::Push(_), Some(error)) = (&flight, &outcome.error)
+                && error.status == Some(503)
+                && error.code.as_deref() == Some(CONTENTION)
+            {
+                self.events.push(Event::Report {
+                    diagnostic: Diagnostic::Error {
+                        message: error.message.clone(),
+                        status: error.status,
+                    },
+                });
+                if self.connected
+                    && !self
+                        .flights
+                        .values()
+                        .any(|f| matches!(f, Flight::PushRetry))
+                {
+                    self.contended = self.contended.saturating_add(1);
+                    let ceiling = (1_000u64 << self.contended.saturating_sub(1).min(5)).min(30_000);
+                    let millis = self.jittered(ceiling);
+                    self.effect(Flight::PushRetry, Operation::Timer { millis });
+                }
+                return Ok(());
+            }
             // A socket is judged when it ends, a request by when it was sent.
             let evidence = if matches!(flight, Flight::Socket) {
                 Some(now)
@@ -322,6 +387,10 @@ impl Control {
         if matches!(flight, Flight::Retry) {
             self.queue.retry_blocked();
             return self.handshake();
+        }
+        if matches!(flight, Flight::PushRetry) {
+            self.wake();
+            return Ok(());
         }
         if matches!(flight, Flight::Socket) {
             match serde_json::from_value::<SocketEvent>(outcome.value.unwrap_or_default())? {
@@ -474,6 +543,7 @@ impl Control {
                     return Err(invalid("Batch acknowledgement correlation mismatch"));
                 }
                 self.failures = 0;
+                self.contended = 0;
                 // Settlement evidence arrives only through the Stream. Raising
                 // the head lets an idle socket's Store pull (C, syncCursor].
                 for result in &receipt.results {
@@ -527,7 +597,8 @@ impl Control {
         });
         if self.connected && !self.flights.values().any(|f| matches!(f, Flight::Retry)) {
             self.failures = self.failures.saturating_add(1);
-            let millis = (250u64.saturating_mul(1u64 << self.failures.min(7))).min(30000);
+            let ceiling = (250u64.saturating_mul(1u64 << self.failures.min(7))).min(30000);
+            let millis = self.jittered(ceiling);
             self.effect(Flight::Retry, Operation::Timer { millis });
         }
     }

@@ -63,7 +63,7 @@ For Query/Fetch, default and explicit true are equivalent; false installs no Mod
 | ID | Required behavior |
 | --- | --- |
 | T1 | Framework-owned transactions use Serializable isolation. Business data, publication metadata and versioned materialization share that transaction snapshot; record/Stream guards preserve position/content correspondence without a namespace-wide publication lock. |
-| T2 | Serialization conflict retries the entire transaction/handler within bounded driver retries, discarding previous output. Exhaustion is infrastructure failure, not business rejection. |
+| T2 | Serialization conflict retries the entire transaction/handler within bounded driver retries, discarding previous output. Exhaustion is infrastructure failure, not business rejection: the request is answered `503 {code: "transaction.contention"}`, and the client sends the same frozen Batch again after its own capped, jittered delay without reconnecting. |
 
 Read-only Queries remain concurrent. Explicit tracking writes membership in the same transaction and may force a whole-handler retry. Application-owned transactions must use Serializable isolation and retry the whole transaction on serialization failure.
 

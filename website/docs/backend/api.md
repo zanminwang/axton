@@ -142,7 +142,7 @@ queries.getTodos = { v2: handleGetTodosV2 }; // GetTodos v2 is a Query
 
 A bare function means v1 only. A missing retained version, unknown version key, non-function value, or a registration under the wrong kind is refused at startup. Dispatch uses the requested version and never falls back to another. An unsupported version is a per-call rejection.
 
-An error that is neither `CallRejected` nor translated to a business code rejects that call with `handler.failed` and reaches `onError`. Other named calls retain their independent outcomes. A retryable database transaction error instead retries the transaction; it is not saved as a permanent business rejection.
+A `CallRejected` or translated business code rejects only that call; other named calls retain their independent outcomes. Any other thrown error reaches `onError` and is not saved as an outcome: it aborts the transaction, and the client sends the Batch again later. Name a failure you know is permanent (a constraint violation, say) in `translateRejection` so it settles as that call's refusal. A retryable database transaction error (`isRetryableTransactionError`) retries the transaction; when the adapter's retries run out the request is answered `503 {code: "transaction.contention"}` with `Retry-After`, reported to `onContention` rather than `onError`, and the client sends the same Batch again after a growing, jittered delay.
 
 ## Bootstrap preparation
 

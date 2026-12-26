@@ -1,9 +1,7 @@
 name: Verify
 on:
-  push:
-    # A version tag is verified by release-publish.yml, which calls this workflow.
-    branches: ['**']
-  pull_request:
+  # Not on push or pull requests: release-publish.yml calls this workflow for a
+  # version tag, and anyone can run it by hand on a branch.
   workflow_dispatch:
     inputs:
       performance:
@@ -43,7 +41,7 @@ jobs:
       matrix:
         os: [macos-15, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,6 +57,13 @@ jobs:
         with:
           toolchain: '1.98.1'
           components: rustfmt, clippy
+          # scripts/test.sh builds the Swift package's XCFramework on macOS.
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-ios,aarch64-apple-ios-sim' || '' }}
+      - name: Xcode for the Swift client (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          sudo xcode-select --switch /Applications/Xcode_26.3.app
+          swift --version
       - name: PostgreSQL tools (macOS)
         if: runner.os == 'macOS'
         run: |

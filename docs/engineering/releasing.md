@@ -25,7 +25,7 @@ Publishing, backend deployment, old-server retirement and legacy-table cleanup a
 ## Normal flow
 
 1. Merge changes to `main` with conventional squash titles (`fix:`, `feat:`, `feat!:`). Release Please keeps one release PR open with the next version, `CHANGELOG.md` and every manifest; its `lockfiles` job commits the matching `Cargo.lock` and `pubspec.lock` refresh to that PR.
-2. Review the version and changelog, then merge the release PR once its checks pass.
+2. Review the version and changelog. Run [Verify](../../.github/workflows/verify.yml) by hand on the release PR's branch (`gh workflow run verify.yml --ref <branch>`); it does not run on pushes or pull requests. Merge the release PR once that run passes on its latest commit. Keep the workflow enabled until the release is complete, because the tag's run calls it.
 3. Release Please tags `vV` and creates a GitHub prerelease. The tag runs Release publish:
 
    ```text

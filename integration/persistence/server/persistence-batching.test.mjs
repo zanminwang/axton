@@ -673,3 +673,164 @@ test("singleton positions preserve live/removal cursors, absent metadata and unt
       [reference[0], reference[0]],
     );
   }));
+
+// The delivery read as it was before its model filter was kept off the
+// (model,identity_key) index: the reference for rows and order.
+const referenceRead = async (
+  tx,
+  { stream, after, models, capacity, pageSize },
+) => {
+  const select = `SELECT r.model,r.identity_key,s.cursor,s.kind FROM axton_stream_record s JOIN axton_record r ON r.id=s.record_id WHERE s.stream=$1 AND s.cursor>$2 AND ($3::text[] IS NULL OR r.model=ANY($3::text[]))`;
+  const { rows } = await tx.query(
+    pageSize == null
+      ? `${select} ORDER BY s.cursor,r.model COLLATE "C",r.identity_key COLLATE "C" LIMIT $4`
+      : `SELECT * FROM (${select} ORDER BY s.cursor FETCH FIRST $5 ROWS WITH TIES) page LIMIT $4`,
+    [
+      stream,
+      after,
+      models,
+      capacity + 1,
+      ...(pageSize == null ? [] : [Math.min(pageSize, capacity) + 1]),
+    ],
+  );
+  if (rows.length > capacity) return null;
+  return rows.map((row) => ({
+    model: row.model,
+    identityKey: row.identity_key,
+    cursor: Number(row.cursor),
+    kind: row.kind,
+  }));
+};
+const seedDelivery = (tx, from, to) =>
+  tx
+    .query(
+      `INSERT INTO axton_record(model,identity_key) SELECT (ARRAY['Entry','entry','Étude','Note'])[1+i%4], json_build_object('id',(ARRAY['a','B','é','_'])[1+i%3]||i)::text FROM generate_series($1::int,$2::int) i`,
+      [from, to],
+    )
+    .then(() =>
+      // Seven records share each cursor; every fifth is a removal and every
+      // third also belongs to another Stream.
+      tx.query(
+        `INSERT INTO axton_stream_record SELECT v.stream,r.id,1+r.id/7,CASE WHEN r.id%5=0 THEN 'remove' ELSE 'upsert' END FROM axton_record r CROSS JOIN (VALUES('User:a'),('User:b')) v(stream) WHERE (v.stream='User:a' OR r.id%3=0) ON CONFLICT DO NOTHING`,
+      ),
+    );
+
+test("delivery reads return the reference rows in the reference order", () =>
+  fixture(async ({ tx, call }) => {
+    await tx.query(
+      "INSERT INTO axton_stream VALUES('User:a',9000),('User:b',9000)",
+    );
+    // Rows sharing a cursor have no defined order inside a page, so pages
+    // compare by cursor sequence and by content.
+    const total = (rows) =>
+      rows && rows.map((row) => JSON.stringify(row)).sort();
+    let compared = 0;
+    const compare = async (size) => {
+      for (const stream of ["User:a", "User:b", "User:none"])
+        for (const after of [0, 1, Math.floor(size / 14), size])
+          for (const models of [
+            null,
+            [],
+            ["Entry"],
+            ["Étude", "entry"],
+            ["Entry", "entry", "Étude", "Note"],
+            ["Missing"],
+          ])
+            for (const [capacity, pageSize] of [
+              [100000, null],
+              [3, null],
+              [100000, 1],
+              [100000, 500],
+              [3, 2],
+            ]) {
+              const request = { stream, after, models, capacity, pageSize };
+              const expected = await referenceRead(tx, request);
+              const actual = await call("deliveryCandidates", request);
+              const label = JSON.stringify({ size, ...request });
+              if (pageSize === null) assert.deepEqual(actual, expected, label);
+              else {
+                assert.deepEqual(total(actual), total(expected), label);
+                assert.deepEqual(
+                  actual?.map((row) => row.cursor),
+                  expected?.map((row) => row.cursor),
+                  label,
+                );
+              }
+              compared += expected?.length ?? 0;
+            }
+    };
+    await compare(0);
+    await seedDelivery(tx, 1, 1);
+    await compare(1);
+    await seedDelivery(tx, 2, 40);
+    await compare(40);
+    await seedDelivery(tx, 41, 20000);
+    await tx.query("ANALYZE axton_record");
+    await tx.query("ANALYZE axton_stream_record");
+    await compare(20000);
+    assert.ok(compared > 100000, `compared ${compared} rows`);
+  }));
+
+test("delivery reads avoid the model index when stale and stop early when fresh", () =>
+  fixture(async ({ tx }) => {
+    let captured;
+    const explain = {
+      ...base,
+      query: async (client, sql, params) => {
+        if (!sql.includes("FROM axton_stream_record s JOIN axton_record r"))
+          return base.query(client, sql, params);
+        captured = (await base.query(client, `EXPLAIN ${sql}`, params))
+          .map((row) => row["QUERY PLAN"])
+          .join("\n");
+        return [];
+      },
+    };
+    const plan = async (pageSize, models) => {
+      captured = undefined;
+      await answer(explain, tx, {
+        op: "sync",
+        request: {
+          op: "deliveryCandidates",
+          stream: "User:a",
+          after: 0,
+          models,
+          capacity: 100000,
+          pageSize,
+        },
+      });
+      return captured;
+    };
+    const analyze = async () => {
+      await tx.query("ANALYZE axton_record");
+      await tx.query("ANALYZE axton_stream_record");
+    };
+    await tx.query(
+      "INSERT INTO axton_stream VALUES('User:a',9000),('User:b',9000)",
+    );
+    await seedDelivery(tx, 1, 1);
+    // Statistics that still describe one row once 20,000 have arrived.
+    await analyze();
+    await seedDelivery(tx, 2, 20000);
+    const one = ["Entry"];
+    const all = ["Entry", "entry", "Étude", "Note"];
+    for (const statistics of ["stale", "fresh"]) {
+      if (statistics === "fresh") await analyze();
+      for (const models of [one, all])
+        for (const pageSize of [null, 500]) {
+          const text = await plan(pageSize, models);
+          const label = `${statistics}, ${models.length} models, pageSize ${pageSize}\n${text}`;
+          assert.match(text, /axton_stream_record/, label);
+          assert.doesNotMatch(
+            text,
+            /axton_record_model_identity_key_key|Join Filter/,
+            label,
+          );
+          // A page walks the cursor index and stops; it never reads and sorts
+          // the rest of the Stream.
+          if (statistics === "fresh" && pageSize !== null) {
+            assert.match(text, /axton_stream_record_cursor/, label);
+            assert.doesNotMatch(text, /Hash Join|Seq Scan|Sort/, label);
+          }
+        }
+    }
+  }));

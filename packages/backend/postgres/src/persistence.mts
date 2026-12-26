@@ -163,7 +163,10 @@ async function answerSync(
       const cap = Math.min(safe(r.capacity), 100000);
       const pageSize =
         r.pageSize == null ? null : Math.min(positiveCounter(r.pageSize), cap);
-      const select = `SELECT r.model,r.identity_key,s.cursor,s.kind FROM axton_stream_record s JOIN axton_record r ON r.id=s.record_id WHERE s.stream=$1 AND s.cursor>$2 AND ($3::text[] IS NULL OR r.model=ANY($3::text[]))`;
+      // `IS TRUE` keeps the model filter off the (model,identity_key) index and
+      // leaves its row estimate intact. With statistics from an almost empty
+      // table the planner otherwise scans that whole index once per member.
+      const select = `SELECT r.model,r.identity_key,s.cursor,s.kind FROM axton_stream_record s JOIN axton_record r ON r.id=s.record_id WHERE s.stream=$1 AND s.cursor>$2 AND ($3::text[] IS NULL OR (r.model=ANY($3::text[])) IS TRUE)`;
       const rows = await q(
         pageSize === null
           ? `${select} ORDER BY s.cursor,r.model COLLATE "C",r.identity_key COLLATE "C" LIMIT $4`

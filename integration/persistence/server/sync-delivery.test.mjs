@@ -434,6 +434,10 @@ test("capacity refusal writes no response state and a later read is rebuilt from
   await q(
     "INSERT INTO axton_stream_record SELECT 'User:alice',id,45,'upsert' FROM axton_record WHERE id>1",
   );
+  // Statistics from before the load can plan this read badly for minutes when
+  // autovacuum has not caught up; this test is about the refusal.
+  await q("ANALYZE axton_record");
+  await q("ANALYZE axton_stream_record");
   await assert.rejects(
     pull(delta("capacity-refusal")),
     (e) => e.code === "delivery.capacity",

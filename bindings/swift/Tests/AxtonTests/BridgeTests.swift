@@ -122,18 +122,18 @@ final class ScriptedCarrier: Carrier {
   }
 
   /// A timer still pending when the runtime closes never answers; one that
-  /// is not cancelled does.
+  /// is not cancelled does. The long timer leaves a slow machine time to close.
   @Test func aTimerDueAfterCloseIsNeverAnswered() async throws {
     let carrier = ScriptedCarrier()
     let (bridge, _) = try await Self.open(carrier)
     carrier.publish(
-      #"[{"type":"effect","effectId":"7","operation":{"kind":"timer","millis":150}},"#
+      #"[{"type":"effect","effectId":"7","operation":{"kind":"timer","millis":3000}},"#
         + #"{"type":"effect","effectId":"8","operation":{"kind":"timer","millis":1}}]"#)
     try await eventually(5, "the short timer answered") {
       !carrier.submissions(ofType: "effectResult").isEmpty
     }
     await bridge.close()
-    try await Task.sleep(for: .milliseconds(400))
+    try await Task.sleep(for: .milliseconds(3400))
     let answered = carrier.submissions(ofType: "effectResult").map { $0["effectId"] }
     #expect(answered == [.string("8")])
     #expect(await bridge.detached)

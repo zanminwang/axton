@@ -76,28 +76,12 @@ while read -r symbol; do
   force+=(-u "$symbol")
 done <"$work/exports.txt"
 
-# Defined global symbols of a library; any `nm` failure stops the build.
+# Defined global symbols of a library; any `nm` failure stops the build. Rust
+# leaves LLVM bitcode in the objects, newer than Apple's `nm` can read, so `nm`
+# is told to read only the native symbols.
 exported() {
   local symbols
-  symbols="$(nm -gU "$1")" || return 1
-  awk 'NF >= 3 {print $NF}' <<<"$symbols" | sort -u
-}
-
-# The same for the Rust static library, where Apple's `nm` cannot read the
-# members that carry Rust's LLVM bitcode (the standard library's) and exits
-# non-zero. Only that error is tolerated, and never for an AXTON crate.
-exported_by_cargo() {
-  local symbols status=0 errors="$work/nm.errors"
-  symbols="$(nm -gU "$1" 2>"$errors")" || status=$?
-  if ((status != 0)); then
-    if ! grep -q 'Unknown attribute kind' "$errors" \
-      || grep -vE '^$|Unknown attribute kind|: no symbols$' "$errors" >&2 \
-      || grep -E '\(axton_[^)]*\): Unknown attribute kind' "$errors" >&2; then
-      cat "$errors" >&2
-      echo "nm failed on $1 (exit $status)" >&2
-      return 1
-    fi
-  fi
+  symbols="$(nm --no-llvm-bc -gU "$1")" || return 1
   awk 'NF >= 3 {print $NF}' <<<"$symbols" | sort -u
 }
 
@@ -107,7 +91,7 @@ for target in "${targets[@]}"; do
   built="$root/target/$target/release/libaxton_mobile.a"
 
   # Every symbol the Rust crate exports must be declared in the header.
-  exported_by_cargo "$built" | { grep '^_axton_mobile_' || true; } >"$work/$target.built.txt"
+  exported "$built" | { grep '^_axton_mobile_' || true; } >"$work/$target.built.txt"
   if ! diff -u "$work/exports.txt" "$work/$target.built.txt"; then
     echo "$header and the symbols exported by $built differ" >&2
     exit 1
@@ -134,7 +118,7 @@ done
 xcodebuild -create-xcframework "${libraries[@]}" -output "$output"
 for target in "${targets[@]}"; do
   echo "nm -gU $target:"
-  nm -gU "$work/$target/libaxton_mobile.a"
+  nm --no-llvm-bc -gU "$work/$target/libaxton_mobile.a"
 done
 echo "exports:"
 sed 's/^_/  /' "$work/exports.txt"

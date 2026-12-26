@@ -1010,3 +1010,138 @@ fn seeded_retry_delays_are_jittered_below_their_ceiling() {
     }
     assert_ne!(contended, CONTENTION, "jittered");
 }
+
+// A refused socket and the push: the socket opens as soon as the HTTP handshake
+// answers, so its refusal can arrive before the Store has finished the
+// handshake's work, which is what wakes the push.
+
+impl Server {
+    /// The HTTP handshake succeeds and the socket is refused before the Store
+    /// has run any of the handshake's work.
+    fn socket_refused_before_store_work(&mut self, end: End) {
+        let (id, _) = self.take_http(HttpRoute::Handshake);
+        let answered = EffectOutcome {
+            ok: true,
+            value: Some(json!(self.handshake_response())),
+            error: None,
+        };
+        self.control.receive(&id, answered, self.clock).unwrap();
+        // `end_socket` runs the Store work only after it reported the end.
+        self.socket = self
+            .take(|operation| matches!(operation, Operation::Socket { .. }))
+            .0;
+        self.end_socket(end);
+    }
+
+    fn pushes(&mut self) -> usize {
+        self.collect();
+        self.effects
+            .iter()
+            .filter(|(_, operation)| {
+                matches!(
+                    operation,
+                    Operation::Http {
+                        route: HttpRoute::Push,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+}
+
+#[test]
+fn a_socket_refused_before_the_store_work_does_not_hold_the_push() {
+    for end in [Failed, Closed] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut server = Server::new(&directory.path().join("db"), 0, true);
+        let mut batches = vec![];
+        let mut delays = vec![];
+        for _ in 0..3 {
+            server.socket_refused_before_store_work(end);
+            assert_eq!(server.pushes(), 1, "the queued Write is pushed once");
+            // Never answered: the reconnect cancels it and sends it again.
+            let (_, body) = server
+                .effects
+                .iter()
+                .find_map(|(id, operation)| match operation {
+                    Operation::Http {
+                        route: HttpRoute::Push,
+                        body,
+                    } => Some((id.clone(), body.clone())),
+                    _ => None,
+                })
+                .unwrap();
+            let request: wire::MutationRequest = serde_json::from_str(&body).unwrap();
+            batches.push((request.batch_id, request.digest, request.mutations.len()));
+            delays.push(server.retry());
+            assert_eq!(server.pushes(), 0, "the reconnect cancels the push");
+        }
+        assert!(
+            batches.iter().all(|batch| *batch == batches[0]),
+            "the same frozen Batch: {batches:?}"
+        );
+        assert_eq!(delays, [500, 1000, 2000], "the backoff still grows");
+        // Answered while the retry waits: it settles without a socket.
+        server.socket_refused_before_store_work(end);
+        server.ack_push();
+        assert_eq!(
+            server.pushes(),
+            0,
+            "an acknowledged Batch is not sent again"
+        );
+    }
+}
+
+#[test]
+fn a_write_made_while_only_the_socket_is_down_is_pushed_at_once() {
+    let (_directory, mut server) = server(0);
+    server.handshake_ok();
+    server.socket_admitted();
+    server.end_socket(Failed);
+    server.local_write();
+    assert_eq!(server.pushes(), 1);
+    // Another write waits behind the push in flight.
+    server.write("later");
+    assert_eq!(server.pushes(), 1);
+}
+
+#[test]
+fn a_push_that_also_fails_waits_for_the_retry_timer() {
+    let (_directory, mut server) = server(0);
+    server.handshake_ok();
+    server.socket_admitted();
+    // The network is gone: the socket ends, then the push fails too.
+    server.end_socket(Failed);
+    server.local_write();
+    let (push, _) = server.take_http(HttpRoute::Push);
+    server.fail(&push, "offline");
+    server.write("later");
+    assert_eq!(server.pushes(), 0, "nothing more is sent before the timer");
+    assert_eq!(server.retry(), 500, "one failure counted, not two");
+    server.handshake_ok();
+    assert_eq!(server.pushes(), 1, "sent again after reconnecting");
+}
+
+#[test]
+fn a_socket_that_ends_after_a_failed_request_does_not_release_the_push() {
+    let (_directory, mut server) = pushing();
+    let (push, _) = server.take_http(HttpRoute::Push);
+    server.fail(&push, "push unavailable");
+    server.end_socket(Failed);
+    server.write("later");
+    assert_eq!(server.pushes(), 0);
+    assert_eq!(server.retry(), 500);
+}
+
+#[test]
+fn a_failed_handshake_holds_the_push() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = Server::new(&directory.path().join("db"), 0, true);
+    for delay in [500, 1000, 2000] {
+        server.handshake_fails();
+        server.write(&format!("offline-{delay}"));
+        assert_eq!(server.pushes(), 0, "offline: nothing is pushed");
+        assert_eq!(server.retry(), delay);
+    }
+}

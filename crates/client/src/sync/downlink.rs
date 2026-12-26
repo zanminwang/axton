@@ -60,6 +60,9 @@ pub struct Control {
     /// request was sent. The handshake and the socket's acknowledgement frame
     /// are neutral: they succeed on every reconnect.
     failures: u32,
+    /// Only the socket has failed since the pending retry timer was set. The
+    /// HTTP handshake had succeeded, so a push need not wait for the timer.
+    socket_retry: bool,
     /// When the current socket's acknowledgement frame arrived. A failure
     /// sets the retry timer, whose handshake clears it.
     socket_acked_at: Option<u64>,
@@ -105,6 +108,7 @@ impl Control {
             wake_after_needs: false,
             waiting_push: None,
             failures: 0,
+            socket_retry: false,
             socket_acked_at: None,
             clock: 0,
             sent: BTreeMap::new(),
@@ -226,15 +230,18 @@ impl Control {
     }
     /// Freeze and send the next push, unless one is in flight or a retry
     /// timer is pending: a failed push waits for its timer, whatever else
-    /// commits meanwhile.
+    /// commits meanwhile. A timer that only the socket set does not hold the
+    /// push: a socket refused before the Store finished the handshake's work
+    /// would otherwise hold it again on every reconnect.
     pub fn wake(&mut self) {
         if self.connected
             && !self.wake_after_needs
             && !self.freezing
-            && !self
-                .flights
-                .values()
-                .any(|f| matches!(f, Flight::Push(_) | Flight::Retry | Flight::PushRetry))
+            && !self.flights.values().any(|f| match f {
+                Flight::Push(_) | Flight::PushRetry => true,
+                Flight::Retry => !self.socket_retry,
+                _ => false,
+            })
         {
             self.freezing = true;
             self.jobs.push_back(StoreCommand::Freeze)
@@ -370,7 +377,7 @@ impl Control {
             let (message, status) = outcome
                 .error
                 .map_or(("network failed".into(), None), |e| (e.message, e.status));
-            self.retry_status(message, status);
+            self.retry_status(message, status, matches!(flight, Flight::Socket));
             return Ok(());
         }
         if matches!(flight, Flight::Refresh) {
@@ -410,7 +417,7 @@ impl Control {
                     });
                     self.schedule(now)?;
                     self.reset_if_healthy(Some(now));
-                    self.retry("socket closed or overflow".into());
+                    self.retry_status("socket closed or overflow".into(), None, true);
                 }
                 SocketEvent::Message { body } => {
                     let raw: serde_json::Value = serde_json::from_str(&body)?;
@@ -589,13 +596,16 @@ impl Control {
         }
     }
     fn retry(&mut self, message: String) {
-        self.retry_status(message, None)
+        self.retry_status(message, None, false)
     }
-    fn retry_status(&mut self, message: String, status: Option<u16>) {
+    /// `socket`: the socket failed, not a request or the Store.
+    fn retry_status(&mut self, message: String, status: Option<u16>, socket: bool) {
         self.events.push(Event::Report {
             diagnostic: Diagnostic::Error { message, status },
         });
-        if self.connected && !self.flights.values().any(|f| matches!(f, Flight::Retry)) {
+        let pending = self.flights.values().any(|f| matches!(f, Flight::Retry));
+        self.socket_retry = socket && (self.socket_retry || !pending);
+        if self.connected && !pending {
             self.failures = self.failures.saturating_add(1);
             let ceiling = (250u64.saturating_mul(1u64 << self.failures.min(7))).min(30000);
             let millis = self.jittered(ceiling);

@@ -69,7 +69,7 @@ The version check compares every manifest, internal pin and lockfile with the ve
 bash scripts/test.sh
 ```
 
-The script checks the release version, builds artifacts, checks Rust formatting and linting, runs Rust and language tests, then exercises persistence, generated APIs, end-to-end flows, documentation examples and the installed npm packages. [CI](../../../.github/workflows/verify.yml) runs it on macOS and Linux and additionally checks optimized artifacts. [Device smoke tests](../../../integration/platform/README.md) are separate.
+The script checks the release version, builds artifacts, checks Rust formatting and linting, runs Rust and language tests, then exercises persistence, generated APIs, end-to-end flows, documentation examples and the installed npm packages. [CI](../../../.github/workflows/verify.yml) runs it on macOS and Linux and additionally checks optimized artifacts; it runs for a release or when started by hand, not on pushes or pull requests. [Device smoke tests](../../../integration/platform/README.md) are separate.
 
 Performance diagnostics are also separate from correctness tests:
 

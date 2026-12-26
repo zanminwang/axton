@@ -1,9 +1,7 @@
 name: Verify
 on:
-  push:
-    # A version tag is verified by release-publish.yml, which calls this workflow.
-    branches: ['**']
-  pull_request:
+  # Not on push or pull requests: release-publish.yml calls this workflow for a
+  # version tag, and anyone can run it by hand on a branch.
   workflow_dispatch:
     inputs:
       performance:

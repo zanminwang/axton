@@ -563,19 +563,19 @@ final class Gate: Sendable {
     let client = try await ScriptedWatchTests.open(carrier)
     let gate = AsyncStream<Void>.makeStream()
     let savepoint = Mutex<Task<Void, any Error>?>(nil)
-    let inBody = Atomic(false)
+    let inBody = Gate()
     let transaction = Task {
       try await client.transaction { tx in
         savepoint.withLock { holder in
           holder = Task {
             try await tx.savepoint {
-              inBody.store(true, ordering: .relaxed)
+              inBody.open()
               for await _ in gate.stream { break }
             }
           }
         }
         // Return while the savepoint's body runs.
-        try await eventually(5, "the savepoint's body") { inBody.load(ordering: .relaxed) }
+        try await eventually(5, "the savepoint's body") { inBody.isOpen }
       }
     }
     try await eventually(5, "the transaction task") { carrier.submissions(ofType: "task").count == 1 }

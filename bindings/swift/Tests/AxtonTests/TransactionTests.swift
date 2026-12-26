@@ -40,6 +40,14 @@ final class Gate: Sendable {
   }
 }
 
+/// A value one task sets and another reads. A class, because Swift 6.2 refuses
+/// a local `Mutex` captured by both tasks.
+final class Held<Value: Sendable>: Sendable {
+  private let state = Mutex<Value?>(nil)
+  var value: Value? { state.withLock { $0 } }
+  func set(_ value: Value) { state.withLock { $0 = value } }
+}
+
 /// Transactions against the real core.
 @Suite struct TransactionTests {
   static func open(_ directory: TemporaryDirectory, _ name: String = "store.db") async throws -> Client {
@@ -562,18 +570,17 @@ final class Gate: Sendable {
     let carrier = ScriptedCarrier()
     let client = try await ScriptedWatchTests.open(carrier)
     let gate = AsyncStream<Void>.makeStream()
-    let savepoint = Mutex<Task<Void, any Error>?>(nil)
+    let savepoint = Held<Task<Void, any Error>>()
     let inBody = Gate()
     let transaction = Task {
       try await client.transaction { tx in
-        savepoint.withLock { holder in
-          holder = Task {
+        savepoint.set(
+          Task {
             try await tx.savepoint {
               inBody.open()
               for await _ in gate.stream { break }
             }
-          }
-        }
+          })
         // Return while the savepoint's body runs.
         try await eventually(5, "the savepoint's body") { inBody.isOpen }
       }
@@ -588,10 +595,10 @@ final class Gate: Sendable {
     gate.continuation.finish()
     // Not awaited: a release that went out would wait for an answer that
     // never comes.
-    let ended = Mutex<Result<Void, any Error>?>(nil)
-    Task { let result = await savepoint.withLock { $0 }!.result; ended.withLock { $0 = result } }
-    try await eventually(5, "the savepoint ended") { ended.withLock { $0 } != nil }
-    #expect(throws: AxtonError.self) { try ended.withLock { $0 }!.get() }
+    let ended = Held<Result<Void, any Error>>()
+    Task { ended.set(await savepoint.value!.result) }
+    try await eventually(5, "the savepoint ended") { ended.value != nil }
+    #expect(throws: AxtonError.self) { try ended.value!.get() }
     carrier.publish(
       #"[{"type":"taskCompleted","requestId":"2","ok":false,"value":null,"error":"rolled back"}]"#)
     _ = try await transaction.result("the transaction")

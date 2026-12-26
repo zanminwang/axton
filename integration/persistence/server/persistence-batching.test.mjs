@@ -771,7 +771,7 @@ test("delivery reads return the reference rows in the reference order", () =>
     assert.ok(compared > 100000, `compared ${compared} rows`);
   }));
 
-test("delivery reads join by record id under stale and fresh statistics", () =>
+test("delivery reads avoid the model index when stale and stop early when fresh", () =>
   fixture(async ({ tx }) => {
     let captured;
     const explain = {
@@ -785,7 +785,7 @@ test("delivery reads join by record id under stale and fresh statistics", () =>
         return [];
       },
     };
-    const plan = async (pageSize) => {
+    const plan = async (pageSize, models) => {
       captured = undefined;
       await answer(explain, tx, {
         op: "sync",
@@ -793,7 +793,7 @@ test("delivery reads join by record id under stale and fresh statistics", () =>
           op: "deliveryCandidates",
           stream: "User:a",
           after: 0,
-          models: ["Entry"],
+          models,
           capacity: 100000,
           pageSize,
         },
@@ -811,13 +811,26 @@ test("delivery reads join by record id under stale and fresh statistics", () =>
     // Statistics that still describe one row once 20,000 have arrived.
     await analyze();
     await seedDelivery(tx, 2, 20000);
+    const one = ["Entry"];
+    const all = ["Entry", "entry", "Étude", "Note"];
     for (const statistics of ["stale", "fresh"]) {
       if (statistics === "fresh") await analyze();
-      for (const pageSize of [null, 500])
-        assert.doesNotMatch(
-          String(await plan(pageSize)),
-          /undefined|axton_record_model_identity_key_key|Join Filter/,
-          `${statistics}, pageSize ${pageSize}`,
-        );
+      for (const models of [one, all])
+        for (const pageSize of [null, 500]) {
+          const text = await plan(pageSize, models);
+          const label = `${statistics}, ${models.length} models, pageSize ${pageSize}\n${text}`;
+          assert.match(text, /axton_stream_record/, label);
+          assert.doesNotMatch(
+            text,
+            /axton_record_model_identity_key_key|Join Filter/,
+            label,
+          );
+          // A page walks the cursor index and stops; it never reads and sorts
+          // the rest of the Stream.
+          if (statistics === "fresh" && pageSize !== null) {
+            assert.match(text, /axton_stream_record_cursor/, label);
+            assert.doesNotMatch(text, /Hash Join|Seq Scan|Sort/, label);
+          }
+        }
     }
   }));
